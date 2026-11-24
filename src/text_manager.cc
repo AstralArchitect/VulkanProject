@@ -30,7 +30,7 @@ void TextureManager::createDescriptorSetLayout()
     vk::DescriptorSetLayoutBinding samplerLayoutBinding{.binding = 1,
                                                         .descriptorType = vk::DescriptorType::eCombinedImageSampler,
                                                         .descriptorCount = 100,
-                                                        .stageFlags = vk::ShaderStageFlagBits::eFragment,
+                                                        .stageFlags = vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute,
                                                         .pImmutableSamplers = nullptr};
 
     std::array<vk::DescriptorSetLayoutBinding, 1> bindings = {samplerLayoutBinding};
@@ -80,6 +80,19 @@ void TextureManager::init(vk::raii::Device& device, vk::raii::PhysicalDevice& ph
     descriptorSet = std::move(sets[0]);
 
     createFallbackTexture();
+}
+
+void TextureManager::cleanup() {
+    descriptorSet = nullptr;
+    descriptorPool = nullptr;
+    descriptorSetLayout = nullptr;
+    textureSampler = nullptr;
+    textures.clear();
+    gltfTextureCache.clear();
+    device = nullptr;
+    physicalDevice = nullptr;
+    commandPool = nullptr;
+    graphicsQueue = nullptr;
 }
 
 uint32_t TextureManager::loadTexture(const tinygltf::Model& model, int textureIndex, const std::string& modelPath, bool isSRGB) {

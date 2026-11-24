@@ -54,13 +54,13 @@ void LogicEngine::updatePlayerMovement(GLFWwindow* window, PhysicsWorld* physics
     glm::vec3 moveRight = glm::normalize(glm::cross(moveForward, glm::vec3(0.0f, 1.0f, 0.0f)));
 
     glm::vec3 moveInput(0.0f);
-    if (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS)
+    if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS)
         moveInput += moveForward;
-    if (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS)
+    if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS)
         moveInput -= moveForward;
-    if (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS)
+    if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS)
         moveInput -= moveRight;
-    if (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS)
+    if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS)
         moveInput += moveRight;
 
     bool isMoving = false;
@@ -70,22 +70,16 @@ void LogicEngine::updatePlayerMovement(GLFWwindow* window, PhysicsWorld* physics
         glm::vec3 dir = glm::normalize(moveInput);
         float speed = isSprinting ? 12.5f : 10.0f;
 
-        // Orienter le personnage vers la direction du déplacement
+        // Orienter le personnage vers la direction du déplacement (actif au sol et en l'air)
         glm::quat targetRot = glm::angleAxis(std::atan2(dir.x, dir.z), glm::vec3(0.0f, 1.0f, 0.0f));
         pose.orientation = glm::slerp(pose.orientation, targetRot, std::min(1.0f, 15.0f * deltaTime));
         physicsWorld->move_kinematic(physicsEntities[playerIndex].physicsBodyId, pose);
 
-        // Raycast pour vérifier le sol devant
-        glm::vec3 rayOrigin = pose.position + dir * 0.5f + glm::vec3(0.0f, 0.5f, 0.0f);
-        glm::vec3 rayDir = glm::vec3(0.0f, -1.0f, 0.0f);
-        bool groundAhead = physicsWorld->raycast(rayOrigin, rayDir, 1.5f, hitDist, hitNormal, hitBody, physicsEntities[playerIndex].physicsBodyId);
-
-        glm::vec3 currentVel = physicsWorld->get_linear_velocity(physicsEntities[playerIndex].physicsBodyId);
-        if (groundAhead && currentAnim != PlayerAnimation::Landing && currentAnim != PlayerAnimation::Jumping) {
+        // Déplacement linéaire appliqué uniquement au sol (aucun contrôle d'impulsion en l'air)
+        if (isGrounded && currentAnim != PlayerAnimation::Landing && currentAnim != PlayerAnimation::Jumping) {
+            glm::vec3 currentVel = physicsWorld->get_linear_velocity(physicsEntities[playerIndex].physicsBodyId);
             physicsWorld->set_linear_velocity(physicsEntities[playerIndex].physicsBodyId, glm::vec3(dir.x * speed, currentVel.y, dir.z * speed));
             isMoving = true;
-        } else {
-            physicsWorld->set_linear_velocity(physicsEntities[playerIndex].physicsBodyId, glm::vec3(currentVel.x, currentVel.y, currentVel.z));
         }
     } else if (glfwGetKey(window, GLFW_KEY_R) == GLFW_PRESS) {
         PhysicsPose initialPose;
@@ -96,9 +90,12 @@ void LogicEngine::updatePlayerMovement(GLFWwindow* window, PhysicsWorld* physics
 
         currentAnim = PlayerAnimation::BindPose;
     } else {
-        glm::vec3 currentVel = physicsWorld->get_linear_velocity(physicsEntities[playerIndex].physicsBodyId);
-        float dampingFactor = 0.8f;
-        physicsWorld->set_linear_velocity(physicsEntities[playerIndex].physicsBodyId, glm::vec3(currentVel.x * dampingFactor, currentVel.y, currentVel.z * dampingFactor));
+        // Amortissement appliqué uniquement au sol lorsque le joueur ne donne pas d'input
+        if (isGrounded) {
+            glm::vec3 currentVel = physicsWorld->get_linear_velocity(physicsEntities[playerIndex].physicsBodyId);
+            float dampingFactor = 0.8f;
+            physicsWorld->set_linear_velocity(physicsEntities[playerIndex].physicsBodyId, glm::vec3(currentVel.x * dampingFactor, currentVel.y, currentVel.z * dampingFactor));
+        }
     }
 
     // Saut
@@ -107,8 +104,6 @@ void LogicEngine::updatePlayerMovement(GLFWwindow* window, PhysicsWorld* physics
             physicsWorld->add_impulse(physicsEntities[playerIndex].physicsBodyId, glm::vec3(0.f, 15000.f, 0.f));
             isGrounded = false;
             lastJumpTime = currentTime;
-        }
-        if (currentAnim != PlayerAnimation::Jumping) {
             currentAnim = PlayerAnimation::Jumping;
             animStartTime = currentTime;
         }
@@ -187,6 +182,17 @@ void loadEntityFromLevel(EntityConfig conf, PhysicsWorld& world, int& playerInde
     }
 
     models.back()->setStaticTransform(glm::scale_slow(glm::mat4(1.f), glm::vec3(conf.transform.scale)) * glm::mat4_cast(conf.transform.rotation));
+
+    if (glm::length(conf.emissive) > 0.0f) {
+        models.back()->setEmissive(conf.emissive);
+    }
+
+    if (!conf.physics.enabled) {
+        glm::mat4 modelMat = glm::translate(glm::mat4(1.0f), conf.transform.position);
+        models.back()->setModelTransform(modelMat);
+        models.back()->setModelTransform(modelMat);
+        return;
+    }
 
     std::string motionSetting = conf.physics.motionType;
     JPH::EMotionType motion = (motionSetting == "Static") ? JPH::EMotionType::Static : (motionSetting == "Kinematic" ? JPH::EMotionType::Kinematic : JPH::EMotionType::Dynamic);

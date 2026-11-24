@@ -314,6 +314,20 @@ namespace VulkanUtils {
         void update(
             const vk::raii::CommandBuffer& cmd,
             const vk::raii::DescriptorSet& cameraDescriptorSet);
+
+        void cleanup() {
+            computeDescriptorSets.clear();
+            computePipeline = nullptr;
+            computePipelineLayout = nullptr;
+            computeDescriptorSetLayout = nullptr;
+            computeDescriptorPool = nullptr;
+            mipViews.clear();
+            sampler = nullptr;
+            mip0CubeView = nullptr;
+            imageView = nullptr;
+            image = nullptr;
+            imageMemory = nullptr;
+        }
     };
 
     void generateMipmaps(

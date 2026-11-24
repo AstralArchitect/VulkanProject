@@ -20,7 +20,7 @@
     "graphics": {
       "enableReflections": true,
       "enableRtao": true,
-      "ffxMaxSamples": 16
+      "ffxMaxSamples": 1
     }
   },
   "entities": [

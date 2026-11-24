@@ -71,8 +71,8 @@ static inline uint32_t findMemoryTypeStatic(uint32_t typeFilter, vk::MemoryPrope
 vk::SurfaceFormatKHR VulkanApp::chooseSwapSurfaceFormat(std::vector<vk::SurfaceFormatKHR> const &availableFormats)
 {
     assert(!availableFormats.empty());
-    const auto formatIt = std::ranges::find_if(availableFormats, [](const auto &format) { return format.format == vk::Format::eB8G8R8A8Srgb && format.colorSpace == vk::ColorSpaceKHR::eSrgbNonlinear; });
-    return availableFormats[0];
+    const auto formatIt = std::ranges::find_if(availableFormats, [](const auto &format) { return format.format == vk::Format::eB8G8R8A8Unorm && format.colorSpace == vk::ColorSpaceKHR::eSrgbNonlinear; });
+    return formatIt != availableFormats.end() ? *formatIt : availableFormats[0];
 }
 
 vk::PresentModeKHR VulkanApp::chooseSwapPresentMode(std::vector<vk::PresentModeKHR> const &availablePresentModes)

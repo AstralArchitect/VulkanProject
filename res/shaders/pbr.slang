@@ -25,6 +25,17 @@ struct CameraUBO {
     //graphsim settings
     uint enableReflections;
     uint enableRtao;
+    uint lightCount;
+    uint frameCounter;
+    float4x4 invViewProj;
+};
+
+struct Light {
+    float4 posOrDir;
+    float4 colorAndRadius;
+    uint isSun;
+    float range;
+    float2 _padding;
 };
 
 struct InstanceData {
@@ -48,6 +59,7 @@ struct InstanceData {
 [vk::binding(1, 0)] RaytracingAccelerationStructure accelerationStructure;
 [vk::binding(2, 0)] StructuredBuffer<InstanceData> instanceDataBuffer;
 [vk::binding(3, 0)] SamplerCube prefilteredSkyMap;
+[vk::binding(4, 0)] StructuredBuffer<Light> lightsBuffer;
 
 struct ModelPushConstants {
     float4x4 model;
@@ -86,7 +98,8 @@ static const float quadratic = 0.032f;
 static const float PI = 3.14159265359;
 static const float EPSILON = 0.001f;
 static const int SHADOW_CONE_SAMPLES = 1;
-static const float SUN_CONE_ANGLE = 0.06f; // ~3.5 degrés d'angle pour le cône solaire (ombres douces)
+static const int MAX_ACTIVE_LIGHTS = 10;
+static const float SUN_CONE_ANGLE = 0.00465f; // ~0.27° (demi-angle réel du soleil sur Terre)
 static const float rtaoMaxDist = 3.0;
 
 static const float ENVIRONMENT_INTENSITY = 1;
@@ -140,16 +153,14 @@ float GeometrySmith(float3 N, float3 V, float3 L, float roughness)
 float calculateCloudShadow(float3 P, float3 sunDir, float time) {
     if (sunDir.y <= 0.01) return 1.0;
 
-    float H_cloud = 25.0;
-    float t = (H_cloud - P.y) / sunDir.y;
-    
-    if (t <= 0.0) return 1.0;
+    float t0 = intersectCloudSphere(P, sunDir, 125.0);
+    float t1 = intersectCloudSphere(P, sunDir, 170.0);
+    if (t0 <= 0.0 || t1 <= 0.0) return 1.0;
 
-    float3 cloudPos = P + sunDir * t;
+    float d0 = sampleCloudDensity(P + sunDir * t0, time, true);
+    float d1 = sampleCloudDensity(P + sunDir * t1, time, true);
 
-    float density = sampleCloudDensity(cloudPos, time);
-
-    return exp(-density * 4.0);
+    return exp(-(d0 + d1) * 3.5);
 }
 
 
@@ -171,36 +182,34 @@ float calculate_rtao(float3 P, float3 N, inout uint seed) {
     getTangentSpace(N, T, B);
 
     float accumulatedVisibility = 0.0;
-    const int rtaoSamples = 2;
+    const int rtaoSamples = 1;
 
-    for (int i = 0; i < rtaoSamples; ++i) {
-        float2 u = float2(next_rand(seed), next_rand(seed));
+    float2 u = float2(next_rand(seed), next_rand(seed));
         
-        float3 localDir = sampleCosineHemisphere(u);
-        float3 dir = normalize(orient_to_world(localDir, N, T, B));
+    float3 localDir = sampleCosineHemisphere(u);
+    float3 dir = normalize(orient_to_world(localDir, N, T, B));
 
-        RayDesc ray;
-        ray.Origin = P + N * 0.05;
-        ray.Direction = dir;
-        ray.TMin = 0.05;
-        ray.TMax = rtaoMaxDist;
+    RayDesc ray;
+    ray.Origin = P + N * 0.05;
+    ray.Direction = dir;
+    ray.TMin = 0.05;
+    ray.TMax = rtaoMaxDist;
 
-        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
-        let rayFlags = RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
+    let rayFlags = RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
 
-        rq.TraceRayInline(accelerationStructure, rayFlags, 0xFF, ray);
+    rq.TraceRayInline(accelerationStructure, rayFlags, 0xFF, ray);
 
-        while (rq.Proceed()) {}
+    while (rq.Proceed()) {}
 
-        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-            float hitT = rq.CommittedRayT();
-            accumulatedVisibility += saturate(hitT / rtaoMaxDist);
-        } else {
-            accumulatedVisibility += 1.0;
-        }
+    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+        float hitT = rq.CommittedRayT();
+        accumulatedVisibility += saturate(hitT / rtaoMaxDist);
+    } else {
+        accumulatedVisibility += 1.0;
     }
 
-    return accumulatedVisibility / float(rtaoSamples);
+    return accumulatedVisibility;
 }
 
 
@@ -347,78 +356,131 @@ float3 orient_to_world(float3 H_local, float3 N, float3 T, float3 B) {
     return H_local.x * T + H_local.y * B + H_local.z * N;
 }
 
-float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float roughnessFactor, float transmission, float3 emission, inout uint seed, int numShadowSamples = SHADOW_CONE_SAMPLES) {
+float3 sampleCone(float3 L, float coneAngle, inout uint seed) {
+    if (coneAngle <= 0.0) {
+        return L;
+    }
+
+    float3 T, B;
+    getTangentSpace(L, T, B);
+
+    float r = sqrt(next_rand(seed));
+    float theta = next_rand(seed) * 2.0 * PI;
+    float sin_angle = r * sin(min(coneAngle, PI * 0.5));
+    float cos_angle = sqrt(max(0.0, 1.0 - sin_angle * sin_angle));
+
+    float3 offset = float3(cos(theta) * sin_angle, sin(theta) * sin_angle, cos_angle);
+    return normalize(orient_to_world(offset, L, T, B));
+}
+
+float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float roughnessFactor, float transmission, float3 emission, inout uint seed, out float outSkyVisibility, int numShadowSamples = SHADOW_CONE_SAMPLES) {
     float3 V = normalize(camera.camPos.xyz - P);
 
-    float3 sunDir = normalize(camera.sunDir.xyz); 
-    float3 L = sunDir;
-    float3 H = normalize(V + L);
-    float NdotL = max(dot(N, L), 0.0);
-    
-    float3 sunColor = float3(0.0);
-    float3 shadowColor = float3(1.0);
+    int topIdx[MAX_ACTIVE_LIGHTS];
+    float topScore[MAX_ACTIVE_LIGHTS];
+    float topCloudShadow[MAX_ACTIVE_LIGHTS];
+    for (int k = 0; k < MAX_ACTIVE_LIGHTS; ++k) {
+        topIdx[k] = -1;
+        topScore[k] = -1.0;
+        topCloudShadow[k] = 1.0;
+    }
+    for (uint i = 0; i < camera.lightCount; ++i) {
+        Light light = lightsBuffer[i];
+        float3 L;
+        float NdotL;
+        float atten = 1.0;
+        float cShadow = 1.0;
 
-    float cloudShadow = calculateCloudShadow(P, sunDir, camera.time);
-
-    if (numShadowSamples >= 1 && NdotL > 0.001 && cloudShadow > 0.001) {
-        float3 accumShadow = float3(0.0);
-        
-        float3 T_sun, B_sun;
-        getTangentSpace(sunDir, T_sun, B_sun);
-        
-        float adaptiveConeAngle = lerp(0.20f, SUN_CONE_ANGLE, cloudShadow);
-        const float GOLDEN_ANGLE = 2.39996323;
-        float randomRotation = next_rand(seed) * 2.0 * PI;
-        
-        for (int i = 0; i < numShadowSamples; ++i) {
-            float r = sqrt((float(i) + 0.5) / float(numShadowSamples));
-            float theta = i * GOLDEN_ANGLE + randomRotation;
-            float sin_angle = r * sin(adaptiveConeAngle);
-            float cos_angle = sqrt(1.0 - sin_angle * sin_angle);
-            
-            float3 offset = float3(cos(theta) * sin_angle, sin(theta) * sin_angle, cos_angle);
-            float3 L_sample = normalize(orient_to_world(offset, sunDir, T_sun, B_sun));
-            
-            if (dot(N, L_sample) > 0.001) {
-                accumShadow += shadow_intensity(P, N, L_sample, 10000.0);
-            } else {
-                accumShadow += float3(1.0);
-            }
-        }
-        sunColor = camera.sunColor.rgb;
-        shadowColor = accumShadow / float(numShadowSamples);
-    } else {
-        sunColor = camera.sunColor.rgb;
-        if (NdotL > 0.001 && cloudShadow > 0.001) {
-            shadowColor = shadow_intensity(P, N, sunDir, 10000.0);
+        if (light.isSun == 1) {
+            L = normalize(light.posOrDir.xyz);
+            NdotL = max(dot(N, L), 0.0);
+            cShadow = (NdotL > 0.001) ? calculateCloudShadow(P, L, camera.time) : 1.0;
+            atten = cShadow;
         } else {
-            shadowColor = float3(1.0);
+            float3 toLight = light.posOrDir.xyz - P;
+            float dist = length(toLight);
+            if (light.range > 0.0 && dist > light.range) continue;
+            L = toLight / max(dist, 0.0001);
+            NdotL = max(dot(N, L), 0.0);
+            atten = 1.0 / max(dist * dist, light.colorAndRadius.w * light.colorAndRadius.w);
+        }
+
+        float score = dot(light.colorAndRadius.rgb, float3(0.2126, 0.7152, 0.0722)) * atten * NdotL;
+        if (score > topScore[MAX_ACTIVE_LIGHTS - 1]) {
+            int insertPos = MAX_ACTIVE_LIGHTS - 1;
+            while (insertPos > 0 && score > topScore[insertPos - 1]) {
+                topScore[insertPos] = topScore[insertPos - 1];
+                topIdx[insertPos] = topIdx[insertPos - 1];
+                topCloudShadow[insertPos] = topCloudShadow[insertPos - 1];
+                insertPos--;
+            }
+            topScore[insertPos] = score;
+            topIdx[insertPos] = int(i);
+            topCloudShadow[insertPos] = cShadow;
         }
     }
-    
+
     float3 Lo = float3(0.0);
-    
-    if (any(shadowColor < 0.999) && NdotL > 0.0 && cloudShadow > 0.001)
-    {
-        float3 radiance = sunColor * (1.0 - shadowColor) * cloudShadow;
-        
-        float3 F0 = lerp(float3(0.04), albedoFactor, metallicFactor);
-        float3 F = fresnelSchlickRoughness(max(dot(H, V), 0.0), F0, roughnessFactor);
 
-        float NDF = DistributionGGX(N, H, roughnessFactor);
-        float G = GeometrySmith(N, V, L, roughnessFactor);
+    for (int k = 0; k < MAX_ACTIVE_LIGHTS; ++k) {
+        if (topIdx[k] == -1) continue;
+        Light light = lightsBuffer[topIdx[k]];
+        float3 L;
+        float dist;
+        float attenuation;
+        float coneAngle;
+        float maxDist;
 
-        float3 numerator = NDF * G * F;
-        float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0);
-        float3 specular = numerator / max(denominator, 0.001);
+        if (light.isSun == 1) {
+            L = normalize(light.posOrDir.xyz);
+            dist = 10000.0;
+            float cloudShadow = topCloudShadow[k];
+            attenuation = cloudShadow;
+            coneAngle = lerp(0.20f, light.colorAndRadius.w, cloudShadow);
+            maxDist = 10000.0;
+        } else {
+            float3 toLight = light.posOrDir.xyz - P;
+            dist = length(toLight);
+            L = toLight / max(dist, 0.0001);
+            float radius = light.colorAndRadius.w;
+            attenuation = 1.0 / max(dist * dist, radius * radius);
+            coneAngle = (radius > 0.0) ? asin(clamp(radius / max(dist, 0.001), 0.0, 1.0)) : 0.0;
+            maxDist = dist - radius - 0.02;
+        }
 
-        float3 kS = F;
-        float3 kD = (float3(1.0) - kS) * (1.0 - metallicFactor);
+        float3 L_sample = (numShadowSamples >= 1) ? sampleCone(L, coneAngle, seed) : L;
 
-        Lo += ((kD * albedoFactor / PI) * NdotL + specular * NdotL) * radiance;
+        float3 shadowColor = float3(0.0);
+        if (dot(N, L_sample) <= 0.001) {
+            shadowColor = float3(1.0);
+        } else if (maxDist > 0.1) {
+            shadowColor = shadow_intensity(P, N, L_sample, maxDist);
+        }
+
+        float NdotL = max(dot(N, L), 0.0);
+        if (any(shadowColor < 0.999999999) && NdotL > 0.0 && max(albedoFactor.r, max(albedoFactor.g, albedoFactor.b)) * attenuation > 0.000001) {
+            float3 H = normalize(V + L);
+            float3 radiance = light.colorAndRadius.rgb * (1.0 - shadowColor) * attenuation;
+
+            float3 F0 = lerp(float3(0.04), albedoFactor, metallicFactor);
+            float3 F = fresnelSchlickRoughness(max(dot(H, V), 0.0), F0, roughnessFactor);
+
+            float NDF = DistributionGGX(N, H, roughnessFactor);
+            float G = GeometrySmith(N, V, L, roughnessFactor);
+
+            float3 numerator = NDF * G * F;
+            float denominator = 4.0 * max(dot(N, V), 0.0) * NdotL;
+            float3 specular = numerator / max(denominator, 0.001);
+
+            float3 kS = F;
+            float3 kD = (float3(1.0) - kS) * (1.0 - metallicFactor);
+
+            Lo += ((kD * albedoFactor / PI) * NdotL + specular * NdotL) * radiance;
+        }
     }
 
     float skyVisibility = calculate_rtao(P, N, seed);
+    outSkyVisibility = skyVisibility;
 
     // Calcul irradiance
     float3 irradiance = prefilteredSkyMap.SampleLevel(N, 6.0).rgb;
@@ -441,115 +503,14 @@ float2 dirToEquirectangularUV(float3 L) {
     return float2(u, v);
 }
 
-float4 apply_reflection(float3 P, float3 N, float3 albedo, float metallicFactor, float roughnessFactor, inout uint seed, out float outRayLength) {
-    if (camera.enableReflections == 0) {
-        outRayLength = 0.0;
-        return float4(0.0, 0.0, 0.0, 1.0);
-    }
-
-    float3 V = normalize(camera.camPos.xyz - P);
-    
-    float3 accumulatedColor = float3(0.0);
-    float accumulatedRayLength = 0.0;
-    float totalWeight = 0.0;
-
-    float3 Tangent;
-    float3 Bitangent;
-    getTangentSpace(N, Tangent, Bitangent);
-
-    const int num_samples = 1;
-
-    for (int i = 0; i < num_samples; ++i) {
-        float2 Xi = float2(next_rand(seed), next_rand(seed));
-        float3 H_local = ImportanceSampleGGX(Xi, max(roughnessFactor, 0.01)); 
-        float3 H = orient_to_world(H_local, N, Tangent, Bitangent);
-        float3 L = normalize(reflect(-V, H));
-
-        if (dot(N, L) <= 0.0) continue;
-
-        RayDesc reflectionRayDesc;
-        float bias = 0.1;
-        reflectionRayDesc.Origin = P + N * bias;
-        reflectionRayDesc.Direction = L;
-        reflectionRayDesc.TMin = 0.01;
-        reflectionRayDesc.TMax = 1e4;
-
-        RayQuery<RAY_FLAG_FORCE_OPAQUE> rq;
-        let rayFlags = RAY_FLAG_FORCE_OPAQUE;
-
-        rq.TraceRayInline(accelerationStructure, rayFlags, 0xFF, reflectionRayDesc);
-        while (rq.Proceed()) {}
-
-        float3 sampleColor = float3(0.0);
-
-        if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-            uint instanceID = rq.CommittedRayInstanceCustomIndex() + rq.CommittedGeometryIndex();
-            uint primIndex = rq.CommittedPrimitiveIndex();
-            float2 bary = rq.CommittedTriangleBarycentrics();
-
-            float hitT = rq.CommittedRayT();
-            accumulatedRayLength += hitT;
-            float3 hitPosition = reflectionRayDesc.Origin + hitT * reflectionRayDesc.Direction;
-
-            InstanceData inst = instanceDataBuffer[instanceID];
-            
-            float4 intersectionColor;
-            if ((inst.activeAttributes & 1u) != 0u) {
-                float2 uv = intersection_uv(instanceID, primIndex, bary);
-                intersectionColor = globalTextures[inst.materialID].SampleLevel(uv, 0);
-            } else {
-                intersectionColor = inst.baseColor;
-            }
-
-            if ((inst.activeAttributes & 4u) != 0u) {
-                float3 normal = intersection_normal(instanceID, primIndex, bary);
-                intersectionColor.rgb = pbr(hitPosition, normal, intersectionColor.xyz, inst.metallic, inst.roughness, inst.transmission, inst.emissiveColor.rgb, seed, 1);
-            }
-
-            sampleColor = intersectionColor.rgb;
-        } else {
-            float maxLod = 5.0; // (Nombre total de mips - 1)
-            float lod = roughnessFactor * maxLod;
-            
-            sampleColor = prefilteredSkyMap.SampleLevel(reflectionRayDesc.Direction, lod).rgb;
-            accumulatedRayLength += 10000.0;
-        }
-
-        // Fresnel calculation on the microfacet
-        float3 F0 = float3(0.04);
-        F0 = lerp(F0, albedo, metallicFactor);
-        float3 F_env = fresnelSchlickRoughness(max(dot(H, V), 0.0), F0, roughnessFactor);
-
-        float3 radiance = sampleColor * F_env;
-        
-        // Anti-firefly (Clamping des valeurs extrêmes HDR)
-        float max_radiance = 100.0;
-        float lum = dot(radiance, float3(0.2126, 0.7152, 0.0722));
-        if (lum > max_radiance) {
-            radiance *= max_radiance / max(lum, 0.001);
-        }
-
-        accumulatedColor += radiance;
-        totalWeight += 1.0;
-    }
-
-    if (totalWeight > 0.0) {
-        outRayLength = accumulatedRayLength / totalWeight;
-        return float4(accumulatedColor / totalWeight, 1.f);
-    }
-
-    outRayLength = 10000.0;
-    return float4(0.f);
-}
-
 struct FragmentOutput
 {
-    float4 directColor : SV_Target0; // Target 0 (Ambiant + Lumière directe)
-    float4 reflection : SV_Target1;  // Target 1 (Reflet bruité linéaire HDR)
-    float4 normal : SV_Target2;      // Target 2 (Normales)
-    float4 roughness : SV_Target3;   // On met float4 pour simplifier parce que j'ai la flemme de changer la fonction d'alloc des renderImages
-    float4 motionVector : SV_Target4;
-    float4 rayLength : SV_Target5;
+    float4 directColor : SV_Target0;     // Target 0 (Ambiant + Lumière directe)
+    float4 albedoMetallic : SV_Target1;  // Target 1 (G-Buffer Albedo.rgb + Metallic.a pour compute reflections)
+    float4 normal : SV_Target2;          // Target 2 (Normales.xyz + skyVisibility.w)
+    float4 roughness : SV_Target3;       // Target 3 (Roughness.r)
+    float4 motionVector : SV_Target4;    // Target 4 (Motion vector.xy)
+    float4 rayLength : SV_Target5;       // Target 5 (Rempli ensuite par compute reflections)
 };
 
 [shader("fragment")]
@@ -568,8 +529,8 @@ FragmentOutput fragMain(VSOutput vertIn) : SV_TARGET {
             albedoFactor = push.baseColor.xyz;
         }
 
-        float metallicFactor;
-        float roughnessFactor;
+        float metallicFactor = 0.f;
+        float roughnessFactor = 1.f;
 
         if ((push.activeAttributes & 2u) != 0u) {
             float3 metallicRoughnessFactor = globalTextures[push.rmTextureIndex].Sample(vertIn.fragTexCoord).xyz;
@@ -583,24 +544,28 @@ FragmentOutput fragMain(VSOutput vertIn) : SV_TARGET {
 
         float3 N = normalize(vertIn.fragNormal);
 
-        color = float4(pbr(P, N, albedoFactor, metallicFactor, roughnessFactor, push.transmissionFactor, push.emissiveColor.rgb, seed, SHADOW_CONE_SAMPLES), 1.f);
-
-        float rayLength = 0.0;
-        float4 reflectionColor = apply_reflection(P, N, albedoFactor, metallicFactor, roughnessFactor, seed, rayLength);
+        float skyVisibility = 1.0;
+        color = float4(pbr(P, N, albedoFactor, metallicFactor, roughnessFactor, push.transmissionFactor, push.emissiveColor.rgb, seed, skyVisibility, SHADOW_CONE_SAMPLES), 1.f);
 
         output.directColor = color;
-        output.reflection = reflectionColor;
-        output.normal = float4(N * 0.5 + 0.5, 1.0);
+        output.albedoMetallic = float4(albedoFactor, metallicFactor);
+        output.normal = float4(N * 0.5 + 0.5, skyVisibility);
         output.roughness = float4(roughnessFactor, 0.0, 0.0, 0.0);
-        output.rayLength = float4(rayLength, 0.0, 0.0, 0.0);
+        output.rayLength = float4(10000.0, 0.0, 0.0, 0.0);
         
     } else if ((push.activeAttributes & 1u) != 0u) {
-        color =  globalTextures[push.albedoTextureIndex].Sample(vertIn.fragTexCoord);
+        color = globalTextures[push.albedoTextureIndex].Sample(vertIn.fragTexCoord);
 
         output.directColor = color;
-        output.reflection = float4(0.0);
-        output.normal = float4(0.0);
-        output.roughness = float4(0.0);
+        output.albedoMetallic = float4(color.rgb, 0.0);
+        output.normal = float4(0.5, 1.0, 0.5, 1.0);
+        output.roughness = float4(1.0, 0.0, 0.0, 0.0);
+        output.rayLength = float4(10000.0, 0.0, 0.0, 0.0);
+    } else {
+        output.directColor = float4(push.baseColor.rgb + push.emissiveColor.rgb, 1.0);
+        output.albedoMetallic = float4(push.baseColor.rgb, 0.0);
+        output.normal = float4(0.5, 1.0, 0.5, 1.0);
+        output.roughness = float4(1.0, 0.0, 0.0, 0.0);
         output.rayLength = float4(10000.0, 0.0, 0.0, 0.0);
     }
     

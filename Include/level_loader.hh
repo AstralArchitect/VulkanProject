@@ -45,6 +45,7 @@ struct EntityConfig {
     std::string name;
     std::string modelPath;
     bool isPlayer = false;
+    glm::vec3 emissive{0.0f};
 
     struct TransformConfig {
         glm::vec3 position{0.0f};
@@ -145,6 +146,9 @@ namespace LevelLoader {
                     entity.name = item.value("name", "Entity");
                     entity.modelPath = item.value("modelPath", "");
                     entity.isPlayer = item.value("isPlayer", false);
+                    if (item.contains("emissive")) {
+                        entity.emissive = parseVec3(item["emissive"], glm::vec3(0.0f));
+                    }
 
                     // Transform
                     if (item.contains("transform")) {

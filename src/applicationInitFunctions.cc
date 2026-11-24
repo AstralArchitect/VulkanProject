@@ -195,10 +195,12 @@ void VulkanApp::initVulkan()
     loadModels();
     createTlas();
 
+    createLightBuffers();
     createUniformBuffers();
     createColorResources();
     createDepthResources();
     createRenderResources();
+    createReflectionResources();
     initFfx();
     createCompositionResources();
     createBackgroundTexture();
@@ -450,9 +452,10 @@ void VulkanApp::createDescriptorSetLayout()
 {
     std::array global_bindings = {
         vk::DescriptorSetLayoutBinding(0, vk::DescriptorType::eUniformBuffer, 1, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute, nullptr),
-        vk::DescriptorSetLayoutBinding(1, vk::DescriptorType::eAccelerationStructureKHR, 1, vk::ShaderStageFlagBits::eFragment, nullptr),
-        vk::DescriptorSetLayoutBinding(2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eFragment, nullptr),
-        vk::DescriptorSetLayoutBinding(3, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment, nullptr),
+        vk::DescriptorSetLayoutBinding(1, vk::DescriptorType::eAccelerationStructureKHR, 1, vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute, nullptr),
+        vk::DescriptorSetLayoutBinding(2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute, nullptr),
+        vk::DescriptorSetLayoutBinding(3, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute, nullptr),
+        vk::DescriptorSetLayoutBinding(4, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eFragment | vk::ShaderStageFlagBits::eCompute, nullptr),
     };
 
     std::array<vk::DescriptorSetLayoutBinding, global_bindings.size()> bindings = global_bindings;
@@ -510,9 +513,9 @@ void VulkanApp::initFfx() {
     graphicsQueue.submit(submitInfo);
     graphicsQueue.waitIdle();
 
-    //                                 reflection                           normal               roughness            motion vector        ray length
-    ffxMgr->updateReprojDescriptorSets(renderImagesView[0], depthImageView, renderImagesView[1], renderImagesView[2], renderImagesView[3], renderImagesView[4]);
-    ffxMgr->updatePrefilDescriptorSets(renderImagesView[0], depthImageView, renderImagesView[1], renderImagesView[2]);
+    //                                 reflection                          normal               roughness            motion vector        ray length
+    ffxMgr->updateReprojDescriptorSets(reflectionImageView, depthImageView, renderImagesView[1], renderImagesView[2], renderImagesView[3], renderImagesView[4]);
+    ffxMgr->updatePrefilDescriptorSets(reflectionImageView, depthImageView, renderImagesView[1], renderImagesView[2]);
     ffxMgr->updateResolvDescriptorSets(renderImagesView[2]);
 }
 
@@ -947,6 +950,28 @@ void VulkanApp::updateTlasInstances(uint32_t currentFrame)
     }
 }
 
+void VulkanApp::createLightBuffers() {
+    vk::DeviceSize bufferSize = sizeof(Light) * MAX_LIGHTS;
+
+    lightBuffers.clear();
+    lightBuffersMemory.clear();
+    lightBuffersMapped.clear();
+
+    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        auto [buffer, bufferMem] = VulkanUtils::createBuffer(
+            device,
+            physicalDevice,
+            bufferSize,
+            vk::BufferUsageFlagBits::eStorageBuffer,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+
+        lightBuffersMapped.emplace_back(bufferMem.mapMemory(0, bufferSize));
+        lightBuffers.emplace_back(std::move(buffer));
+        lightBuffersMemory.emplace_back(std::move(bufferMem));
+    }
+}
+
 void VulkanApp::createUniformBuffers()
 {
     cameraUniformBuffers.clear();
@@ -984,9 +1009,9 @@ void VulkanApp::createRenderResources()
     vk::Format renderFormat = findSupportedFormat(
         {vk::Format::eR16G16B16A16Sfloat, vk::Format::eR8G8B8A8Unorm, vk::Format::eB8G8R8A8Unorm},
         vk::ImageTiling::eOptimal,
-        vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eSampledImage);
+        vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eStorageImage);
 
-    vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc;
+    vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc;
 
     for (int i = 0; i < sizeof(renderImages) / sizeof(vk::raii::Image); i++)
     {
@@ -998,6 +1023,101 @@ void VulkanApp::createRenderResources()
         renderImagesView[i] = VulkanUtils::createImageView(
             device, *(renderImages[i]), renderFormat, vk::ImageAspectFlagBits::eColor);
     }
+}
+
+void VulkanApp::createReflectionResources()
+{
+    reflectionDescriptorSet = nullptr;
+    reflectionDescriptorPool = nullptr;
+    reflectionPipeline = nullptr;
+    reflectionPipelineLayout = nullptr;
+    reflectionDescriptorSetLayout = nullptr;
+    reflectionImageView = nullptr;
+    reflectionImage = nullptr;
+    reflectionImageMemory = nullptr;
+
+    vk::Format renderFormat = findSupportedFormat(
+        {vk::Format::eR16G16B16A16Sfloat, vk::Format::eR8G8B8A8Unorm, vk::Format::eB8G8R8A8Unorm},
+        vk::ImageTiling::eOptimal,
+        vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eStorageImage);
+
+    std::tie(reflectionImage, reflectionImageMemory) = VulkanUtils::createImage(
+        device, physicalDevice, swapChainExtent.width, swapChainExtent.height,
+        renderFormat, vk::ImageTiling::eOptimal,
+        vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+        vk::MemoryPropertyFlagBits::eDeviceLocal, vk::SampleCountFlagBits::e1);
+
+    reflectionImageView = VulkanUtils::createImageView(
+        device, *reflectionImage, renderFormat, vk::ImageAspectFlagBits::eColor);
+
+    std::array<vk::DescriptorSetLayoutBinding, 6> bindings = {
+        vk::DescriptorSetLayoutBinding{.binding = 0, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 1, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 2, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 3, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 4, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 5, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}
+    };
+
+    vk::DescriptorSetLayoutCreateInfo layoutInfo{
+        .bindingCount = static_cast<uint32_t>(bindings.size()),
+        .pBindings = bindings.data()};
+    reflectionDescriptorSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
+
+    std::array<vk::DescriptorSetLayout, 3> setLayouts = {
+        *descriptorSetLayout,                    // Set 0 (Caméra, TLAS, InstanceData, Sky, Lights)
+        *textureManager.getDescriptorSetLayout(), // Set 1 (Textures bindless)
+        *reflectionDescriptorSetLayout           // Set 2 (G-Buffer + sorties réflexions)
+    };
+
+    vk::PipelineLayoutCreateInfo pipelineLayoutInfo{
+        .setLayoutCount = static_cast<uint32_t>(setLayouts.size()),
+        .pSetLayouts = setLayouts.data()};
+    reflectionPipelineLayout = vk::raii::PipelineLayout(device, pipelineLayoutInfo);
+
+    vk::raii::ShaderModule shaderModule = VulkanUtils::createShaderModule(VulkanUtils::readFile("builddir/reflections.spv"), device);
+    vk::ComputePipelineCreateInfo pipelineInfo{
+        .stage = vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eCompute,
+            .module = *shaderModule,
+            .pName = "main"},
+        .layout = *reflectionPipelineLayout};
+    reflectionPipeline = vk::raii::Pipeline(device, nullptr, pipelineInfo);
+
+    std::array<vk::DescriptorPoolSize, 2> poolSizes = {
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eSampledImage, .descriptorCount = 4},
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eStorageImage, .descriptorCount = 2}
+    };
+    vk::DescriptorPoolCreateInfo poolInfo{
+        .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = 1,
+        .poolSizeCount = static_cast<uint32_t>(poolSizes.size()),
+        .pPoolSizes = poolSizes.data()};
+    reflectionDescriptorPool = vk::raii::DescriptorPool(device, poolInfo);
+
+    vk::DescriptorSetLayout rawLayout = *reflectionDescriptorSetLayout;
+    vk::DescriptorSetAllocateInfo allocInfo{
+        .descriptorPool = *reflectionDescriptorPool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &rawLayout};
+    reflectionDescriptorSet = std::move(device.allocateDescriptorSets(allocInfo).front());
+
+    vk::DescriptorImageInfo depthInfo{.imageView = *depthImageView, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo albedoInfo{.imageView = *renderImagesView[0], .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo normalInfo{.imageView = *renderImagesView[1], .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo roughnessInfo{.imageView = *renderImagesView[2], .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo outReflInfo{.imageView = *reflectionImageView, .imageLayout = vk::ImageLayout::eGeneral};
+    vk::DescriptorImageInfo outRayLenInfo{.imageView = *renderImagesView[4], .imageLayout = vk::ImageLayout::eGeneral};
+
+    std::array<vk::WriteDescriptorSet, 6> writes = {
+        vk::WriteDescriptorSet{.dstSet = *reflectionDescriptorSet, .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &depthInfo},
+        vk::WriteDescriptorSet{.dstSet = *reflectionDescriptorSet, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &albedoInfo},
+        vk::WriteDescriptorSet{.dstSet = *reflectionDescriptorSet, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &normalInfo},
+        vk::WriteDescriptorSet{.dstSet = *reflectionDescriptorSet, .dstBinding = 3, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &roughnessInfo},
+        vk::WriteDescriptorSet{.dstSet = *reflectionDescriptorSet, .dstBinding = 4, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outReflInfo},
+        vk::WriteDescriptorSet{.dstSet = *reflectionDescriptorSet, .dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outRayLenInfo}
+    };
+    device.updateDescriptorSets(writes, nullptr);
 }
 
 void VulkanApp::createCompositionResources()
@@ -1096,7 +1216,7 @@ void VulkanApp::createDescriptorPool()
     std::array poolSize{
         vk::DescriptorPoolSize(vk::DescriptorType::eUniformBuffer, MAX_FRAMES_IN_FLIGHT),
         vk::DescriptorPoolSize(vk::DescriptorType::eAccelerationStructureKHR, MAX_FRAMES_IN_FLIGHT),
-        vk::DescriptorPoolSize(vk::DescriptorType::eStorageBuffer, MAX_FRAMES_IN_FLIGHT),
+        vk::DescriptorPoolSize(vk::DescriptorType::eStorageBuffer, MAX_FRAMES_IN_FLIGHT * 2),
         vk::DescriptorPoolSize(vk::DescriptorType::eCombinedImageSampler, MAX_FRAMES_IN_FLIGHT)};
     vk::DescriptorPoolCreateInfo poolInfo{
         .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
@@ -1142,6 +1262,12 @@ void VulkanApp::createDescriptorSets()
             .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal
         };
 
+        vk::DescriptorBufferInfo lightBufferInfo{
+            .buffer = *lightBuffers[i],
+            .offset = 0,
+            .range = sizeof(Light) * MAX_LIGHTS
+        };
+
         std::array descriptorWrites{
             vk::WriteDescriptorSet{
                 .dstSet = *cameraDescriptorSets[i],
@@ -1170,7 +1296,14 @@ void VulkanApp::createDescriptorSets()
                 .dstArrayElement = 0,
                 .descriptorCount = 1,
                 .descriptorType = vk::DescriptorType::eCombinedImageSampler,
-                .pImageInfo = &imageInfo}
+                .pImageInfo = &imageInfo},
+            vk::WriteDescriptorSet{
+                .dstSet = *cameraDescriptorSets[i],
+                .dstBinding = 4,
+                .dstArrayElement = 0,
+                .descriptorCount = 1,
+                .descriptorType = vk::DescriptorType::eStorageBuffer,
+                .pBufferInfo = &lightBufferInfo}
             };
 
         device.updateDescriptorSets(descriptorWrites, {});
@@ -1205,12 +1338,17 @@ void VulkanApp::recreateSwapChain()
     createColorResources();
     createDepthResources();
     createRenderResources();
+    createReflectionResources();
     createCompositionResources();
     initFfx();
 }
 
 void VulkanApp::cleanup()
 {
+    if (*device) {
+        device.waitIdle();
+    }
+
     cleanupImGui();
 
     delete ffxMgr;
@@ -1222,10 +1360,91 @@ void VulkanApp::cleanup()
     physicsWorld.reset();
     PhysicsWorld::global_shutdown();
 
-    // RAII handles are automatically destroyed in the reverse order of their declaration.
-    // Since 'device' is declared before the Vulkan resources, it will safely be destroyed last.
+    // Release all Vulkan resources before destroying the GLFW window / X11 Display,
+    // so vkDestroySwapchainKHR / vkDestroySurfaceKHR never touch a closed Display*.
+    lightBuffersMapped.clear();
+    lightBuffers.clear();
+    lightBuffersMemory.clear();
 
-    glfwDestroyWindow(window);
+    instanceDataBuffersMapped.clear();
+    instanceDataBuffers.clear();
+    instanceDataBuffersMemory.clear();
+
+    instancesBuffersMapped.clear();
+    instancesBuffers.clear();
+    instancesBuffersMemory.clear();
+
+    tlasHandles.clear();
+    tlasScratchBuffers.clear();
+    tlasScratchBuffersMemory.clear();
+    tlasBuffers.clear();
+    tlasBuffersMemory.clear();
+
+    inFlightFences.clear();
+    renderFinishedSemaphores.clear();
+    presentCompleteSemaphores.clear();
+
+    cameraDescriptorSets.clear();
+    descriptorPool = nullptr;
+    cameraUniformBuffersMapped.clear();
+    cameraUniformBuffers.clear();
+    cameraUniformBuffersMemory.clear();
+
+    backgroundTexture.cleanup();
+
+    colorImageView = nullptr;
+    colorImage = nullptr;
+    colorImageMemory = nullptr;
+
+    compositionDescriptorSets.clear();
+    compositionPipeline = nullptr;
+    compositionPipelineLayout = nullptr;
+    compositionDescriptorSetLayout = nullptr;
+    compositionDescriptorPool = nullptr;
+
+    reflectionDescriptorSet = nullptr;
+    reflectionPipeline = nullptr;
+    reflectionPipelineLayout = nullptr;
+    reflectionDescriptorSetLayout = nullptr;
+    reflectionDescriptorPool = nullptr;
+    reflectionImageView = nullptr;
+    reflectionImage = nullptr;
+    reflectionImageMemory = nullptr;
+
+    for (auto &view : renderImagesView) view = nullptr;
+    for (auto &img : renderImages) img = nullptr;
+    for (auto &mem : renderImagesMemory) mem = nullptr;
+
+    depthImageView = nullptr;
+    depthImage = nullptr;
+    depthImageMemory = nullptr;
+
+    skinMgr.reset();
+    textureManager.cleanup();
+
+    commandBuffers.clear();
+    commandPool = nullptr;
+
+    backgroundPipeline = nullptr;
+    graphicsPipeline = nullptr;
+    pipelineLayout = nullptr;
+    descriptorSetLayout = nullptr;
+
+    swapChainImageViews.clear();
+    swapChainImages.clear();
+    swapChain = nullptr;
+
+    surface = nullptr;
+    graphicsQueue = nullptr;
+    device = nullptr;
+    physicalDevice = nullptr;
+    debugMessenger = nullptr;
+    instance = nullptr;
+
+    if (window) {
+        glfwDestroyWindow(window);
+        window = nullptr;
+    }
     glfwTerminate();
 }
 

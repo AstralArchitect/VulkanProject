@@ -147,11 +147,11 @@ float3 calculateProceduralSky(float3 rayDir, float3 sunDir, float3 sunColor, int
 
     float sunAngularSize = 0.9995; // Controle la taille du disque solaire
     float sunDisk = smoothstep(sunAngularSize, sunAngularSize + 0.0002, cosTheta);
-    float3 sunColor = sunColor * sunDisk; // Lumiere intense (HDR)
+    float3 sunDiskColor = sunColor * sunDisk; // Lumiere intense (HDR)
 
     float horizonFade = smoothstep(-0.2, 0.0, v.y);
 
-    float3 daySky = (skyBase + mieColor + sunColor) * horizonFade;
+    float3 daySky = (skyBase + mieColor + sunDiskColor) * horizonFade;
 
     // Night sky
     float3 nightSkyColor = float3(0.001, 0.002, 0.006);
@@ -164,9 +164,9 @@ float3 calculateProceduralSky(float3 rayDir, float3 sunDir, float3 sunColor, int
 
     float3 skyClear = lerp(daySky, nightSky, nightFactor);
 
-    float4 cloud = calculateClouds(v, s, camera.sunColor.rgb, camera.time, nightFactor, mipLevel);
+    float4 cloud = calculateClouds(camera.camPos.xyz, v, s, sunColor, skyColorHorizon, camera.time, nightFactor, mipLevel);
 
-    return lerp(skyClear, cloud.rgb, cloud.a);
+    return skyClear * (1.0 - cloud.a) + cloud.rgb;
 }
 
 [shader("compute")]
@@ -195,15 +195,42 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         float2 Xi = Hammersley(i, SAMPLE_COUNT);
         float3 H = ImportanceSampleGGX(Xi, N, push.roughness);
         float3 L = normalize(2.0 * dot(V, H) * H - V);
-
         float NdotL = max(dot(N, L), 0.0);
         if (NdotL > 0.0) {
             float3 skySample = inputSkyCubemapMip0.SampleLevel(L, 0.0).rgb;
+            
+            // --- Clamping adaptatif anti-firefly linéaire selon la rugosité ---
+            // À roughness = 0 (miroir) : maxIntensity = 100 (reflets spéculaires nets non bridés)
+            // À roughness = 1 (diffus) : maxIntensity = 2.0 (supprime les points blancs isolés)
+            float maxIntensity = lerp(100.0, 2.0, push.roughness);
+            float lum = dot(skySample, float3(0.2126, 0.7152, 0.0722));
+            if (lum > maxIntensity) {
+                skySample *= (maxIntensity / lum);
+            }
             
             prefilteredColor += skySample * NdotL;
             totalWeight += NdotL;
         }
     }
+
+    // --- Diffusion continue et 100% linéaire du Soleil et de la Lune ---
+    // Transition continue proportionnelle à la rugosité (pas de seuil arbitraire)
+    float3 sunDir = normalize(camera.sunDir.xyz);
+    float3 moonDir = -sunDir;
+
+    float sunElevation = sunDir.y;
+    float nightFactor = saturate(-sunElevation * 4.0);
+    float dayFactor = 1.0 - nightFactor;
+
+    // Éclairement diffus hémisphérique du Soleil et de la Lune
+    float sunNdotL = max(dot(N, sunDir), 0.0);
+    float moonNdotL = max(dot(N, moonDir), 0.0);
+
+    float3 sunDiffuse = camera.sunColor.rgb * sunNdotL * (0.015 * dayFactor);
+    float3 moonDiffuse = float3(2.0, 2.2, 2.5) * moonNdotL * (0.02 * nightFactor);
+
+    float3 celestialDiffuse = (sunDiffuse + moonDiffuse) * push.roughness;
+    prefilteredColor += celestialDiffuse * totalWeight;
 
     prefilteredColor = prefilteredColor / max(totalWeight, 0.001);
     outputCubemap[int3(texel, face)] = float4(prefilteredColor, 1.0);

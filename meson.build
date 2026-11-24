@@ -65,6 +65,7 @@ custom_target(
     'compile_slang_shader',
     input: 'res/shaders/pbr.slang',
     output: 'shader.spv',
+    depend_files: files('res/shaders/compute/cloud_common.slang'),
     command: [
         slangc,
         '@INPUT@',
@@ -115,6 +116,23 @@ custom_target(
 )
 
 custom_target(
+    'compile_slang_reflections',
+    input: 'res/shaders/compute/reflections.slang',
+    output: 'reflections.spv',
+    command: [
+        slangc,
+        '@INPUT@',
+        '-target', 'spirv',
+        '-profile', 'spirv_1_4',
+        '-emit-spirv-directly',
+        '-fvk-use-entrypoint-name',
+        '-entry', 'main',
+        '-o', '@OUTPUT@',
+    ],
+    build_by_default: true,
+)
+
+custom_target(
     'compile_slang_skinning',
     input: 'res/shaders/compute/skinning.slang',
     output: 'skinning.spv',
@@ -135,7 +153,7 @@ custom_target(
     'compile_slang_sky_prefilter',
     input: 'res/shaders/compute/sky_prefilter.slang',
     output: 'sky_prefilter.spv',
-    depend_files: files('res/shaders/compute/clouds.slang'),
+    depend_files: files('res/shaders/compute/clouds.slang', 'res/shaders/compute/cloud_common.slang'),
     command: [
         slangc,
         '@INPUT@',

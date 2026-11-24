@@ -4,7 +4,7 @@ subprojects/imgui/*
 tinygltf-*/
 glfw-*/
 glm-*/
-subprojects/tinyobjloader/
+subprojects/imgui/
 .wraplock
 .vscode/
 .cache/

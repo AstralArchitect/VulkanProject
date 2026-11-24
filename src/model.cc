@@ -20,6 +20,24 @@ GltfMaterial::GltfMaterial(const tinygltf::Model &root, tinygltf::Material mater
         emissive_factor[0] = emissive_factor[1] = emissive_factor[2] = 0.0;
     }
 
+    double emissiveStrength = 1.0;
+    auto emissiveExtIt = material.extensions.find("KHR_materials_emissive_strength");
+    if (emissiveExtIt != material.extensions.end())
+    {
+        const tinygltf::Value& extValue = emissiveExtIt->second;
+        if (extValue.Has("emissiveStrength"))
+        {
+            const tinygltf::Value& val = extValue.Get("emissiveStrength");
+            if (val.IsNumber())
+            {
+                emissiveStrength = val.GetNumberAsDouble();
+            }
+        }
+    }
+    emissive_factor[0] *= emissiveStrength;
+    emissive_factor[1] *= emissiveStrength;
+    emissive_factor[2] *= emissiveStrength;
+
     transmission_factor = 0.0;
 
     auto extIt = material.extensions.find("KHR_materials_transmission");
@@ -103,7 +121,7 @@ void GltfPrimitive::draw(vk::raii::CommandBuffer &commandBuffer, vk::raii::Pipel
     commandBuffer.drawIndexed(indexCount, 1, firstIndex, static_cast<int32_t>(vertexOffset), 0);
 }
 
-GltfPrimitive::GltfPrimitive(const tinygltf::Model &root, uint32_t primfirstIndex, uint32_t primIndexCount, uint32_t primVertexCount, vk::DeviceSize primByteOffset, tinygltf::Material gltfMaterial, bool hasNormals, vk::VertexInputBindingDescription2EXT binding, std::vector<vk::VertexInputAttributeDescription2EXT> attributes, TextureManager &textureManager, const std::string& modelPath)
+GltfPrimitive::GltfPrimitive(const tinygltf::Model &root, uint32_t primfirstIndex, uint32_t primIndexCount, uint32_t primVertexCount, vk::DeviceSize primByteOffset, tinygltf::Material gltfMaterial, bool hasNormals, vk::VertexInputBindingDescription2EXT binding, std::vector<vk::VertexInputAttributeDescription2EXT> attributes, TextureManager &textureManager, const std::string& modelPath, glm::vec3 primLocalCenter, float primLocalRadius)
 {
     firstIndex = primfirstIndex;
     indexCount = primIndexCount;
@@ -111,6 +129,8 @@ GltfPrimitive::GltfPrimitive(const tinygltf::Model &root, uint32_t primfirstInde
     vertexCount = primVertexCount;
     vertexBindingDescription = binding;
     vertexAttributeDescriptions = attributes;
+    localCenter = primLocalCenter;
+    localRadius = primLocalRadius;
 
     material = GltfMaterial(root, gltfMaterial, hasNormals, textureManager, modelPath);
 }
@@ -399,6 +419,45 @@ void GltfNode::populateTlasInstances(
     }
 }
 
+void GltfNode::collectEmissiveLights(
+    std::vector<Light>& outLights,
+    glm::mat4 parentMatrix,
+    bool isSkinned,
+    glm::mat4 rootTransform) const
+{
+    glm::mat4 globalTransform = parentMatrix * node_transform;
+    if (mesh)
+    {
+        glm::mat4 renderTransform = isSkinned ? rootTransform : globalTransform;
+        float scaleX = glm::length(glm::vec3(renderTransform[0]));
+        float scaleY = glm::length(glm::vec3(renderTransform[1]));
+        float scaleZ = glm::length(glm::vec3(renderTransform[2]));
+        float avgScale = (scaleX + scaleY + scaleZ) / 3.0f;
+
+        for (const auto& prim : mesh->getPrimitives())
+        {
+            glm::vec3 emissive = prim.getMaterial().getEmissive();
+            if (glm::dot(emissive, emissive) > 0.0001f)
+            {
+                glm::vec3 worldPos = glm::vec3(renderTransform * glm::vec4(prim.getLocalCenter(), 1.0f));
+                float worldRadius = prim.getLocalRadius() * avgScale;
+                outLights.push_back(Light{
+                    glm::vec4(worldPos, 1.0f),
+                    glm::vec4(emissive, worldRadius),
+                    0u,
+                    0.0f,
+                    glm::vec2(0.0f)
+                });
+            }
+        }
+    }
+
+    for (const auto& child : children)
+    {
+        child.collectEmissiveLights(outLights, globalTransform, isSkinned, rootTransform);
+    }
+}
+
 void GltfModel::createVertexBuffer()
 {
     if (globalVertexData.empty())
@@ -649,6 +708,8 @@ GltfModel::GltfModel(const std::string &path, vk::raii::Device &device, vk::raii
                 .divisor = 1};
 
             vk::DeviceSize byteOffset = globalVertexData.size();
+            glm::vec3 minPos(std::numeric_limits<float>::max());
+            glm::vec3 maxPos(std::numeric_limits<float>::lowest());
 
             for (size_t i = 0; i < posAccessor.count; i++)
             {
@@ -667,6 +728,9 @@ GltfModel::GltfModel(const std::string &path, vk::raii::Device &device, vk::raii
                 } else {
                     vertex.pos = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
                 }
+
+                minPos = glm::min(minPos, glm::vec3(vertex.pos));
+                maxPos = glm::max(maxPos, glm::vec3(vertex.pos));
 
                 if (hasNormals)
                 {
@@ -819,8 +883,16 @@ GltfModel::GltfModel(const std::string &path, vk::raii::Device &device, vk::raii
                 material = model.materials[primitive.material];
             }
 
+            if (posAccessor.minValues.size() == 3 && posAccessor.maxValues.size() == 3) {
+                minPos = glm::vec3(static_cast<float>(posAccessor.minValues[0]), static_cast<float>(posAccessor.minValues[1]), static_cast<float>(posAccessor.minValues[2]));
+                maxPos = glm::vec3(static_cast<float>(posAccessor.maxValues[0]), static_cast<float>(posAccessor.maxValues[1]), static_cast<float>(posAccessor.maxValues[2]));
+            }
+            glm::vec3 primLocalCenter = (posAccessor.count > 0) ? 0.5f * (minPos + maxPos) : glm::vec3(0.0f);
+            glm::vec3 primExtents = (posAccessor.count > 0) ? (maxPos - minPos) : glm::vec3(0.0f);
+            float primLocalRadius = 0.5f * std::max({primExtents.x, primExtents.y, primExtents.z});
+
             // Create a GltfPrimitive and add it to the GltfMesh
-            GltfPrimitive gltfPrimitive(model, firstIndex, static_cast<uint32_t>(indexCount), posAccessor.count, byteOffset, material, hasNormals, binding, attributes, textureManager, path);
+            GltfPrimitive gltfPrimitive(model, firstIndex, static_cast<uint32_t>(indexCount), posAccessor.count, byteOffset, material, hasNormals, binding, attributes, textureManager, path, primLocalCenter, primLocalRadius);
             gltfMesh.addPrimitive(std::move(gltfPrimitive));
         }
     }

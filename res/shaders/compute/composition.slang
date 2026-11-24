@@ -7,7 +7,7 @@
 [vk::binding(5, 0)] Texture2D<float4> inRoughness;
 
 struct PushConstants {
-    uint isMenuOpen;
+    uint flags; // bit 0: isMenuOpen, bit 1: enableReflections
 };
 [vk::push_constant] PushConstants push;
 
@@ -27,78 +27,74 @@ void main(uint3 threadId : SV_DispatchThreadID)
     if (int(texCoords.x) >= int(width) || int(texCoords.y) >= int(height)) return;
 
     float4 directColor = inDirectColor.Load(int3(texCoords, 0));
-    float4 reflection = inReflection.Load(int3(texCoords, 0));
-    float roughness = inRoughness.Load(int3(texCoords, 0)).r;
-    float centerDepth = inDepth.Load(int3(texCoords, 0)).r;
-    float3 centerNormal = inNormal.Load(int3(texCoords, 0)).rgb * 2.0 - 1.0;
+    bool enableReflections = (push.flags & 2u) != 0u;
+    bool isMenuOpen = (push.flags & 1u) != 0u;
 
-    float3 finalReflection = reflection.rgb;
+    float3 finalReflection = float3(0.0);
 
-    // Apply Gaussian blur to reflection if surface is rough (> 0.02) and not background (depth < 1.0)
-    if (roughness > 0.02 && centerDepth < 1.0)
+    if (enableReflections)
     {
-        // Compute blur radius and Gaussian sigma based on material roughness
-        float maxRadius = 16.0; // Maximum blur radius in pixels for roughness = 1.0
-        float radius = roughness * maxRadius;
-        float sigma = max(0.5, radius * 0.5);
-        float twoSigmaSq = 2.0 * sigma * sigma;
+        float4 reflection = inReflection.Load(int3(texCoords, 0));
+        float roughness = inRoughness.Load(int3(texCoords, 0)).r;
+        float centerDepth = inDepth.Load(int3(texCoords, 0)).r;
+        float3 centerNormal = inNormal.Load(int3(texCoords, 0)).rgb * 2.0 - 1.0;
 
-        int intRadius = clamp(int(ceil(radius)), 1, 16);
+        finalReflection = reflection.rgb;
 
-        // Adaptive step size to maintain high performance while keeping blur smooth
-        int step = max(1, intRadius / 6);
-
-        float3 blurredReflection = float3(0.0);
-        float totalWeight = 0.0;
-
-        for (int dy = -intRadius; dy <= intRadius; dy += step)
+        // Flou bilatéral léger 5x5 max (au lieu de 17x17) pour lisser les zones rugueuses sans plomber la 4K
+        if (roughness > 0.05 && centerDepth < 1.0)
         {
-            int y = clamp(texCoords.y + dy, 0, int(height) - 1);
+            int intRadius = (roughness > 0.25) ? 2 : 1;
+            float sigma = max(0.75, float(intRadius) * 0.75);
+            float twoSigmaSq = 2.0 * sigma * sigma;
 
-            for (int dx = -intRadius; dx <= intRadius; dx += step)
+            float3 blurredReflection = float3(0.0);
+            float totalWeight = 0.0;
+
+            for (int dy = -intRadius; dy <= intRadius; ++dy)
             {
-                int x = clamp(texCoords.x + dx, 0, int(width) - 1);
+                int y = clamp(texCoords.y + dy, 0, int(height) - 1);
 
-                // Gaussian spatial weight based on exact pixel distance
-                float distSq = float(dx * dx + dy * dy);
-                float spatialWeight = exp(-distSq / twoSigmaSq);
+                for (int dx = -intRadius; dx <= intRadius; ++dx)
+                {
+                    int x = clamp(texCoords.x + dx, 0, int(width) - 1);
 
-                float3 sampleRefl = inReflection.Load(int3(x, y, 0)).rgb;
-                float3 sampleNorm = inNormal.Load(int3(x, y, 0)).rgb * 2.0 - 1.0;
-                float sampleDepth = inDepth.Load(int3(x, y, 0)).r;
+                    float distSq = float(dx * dx + dy * dy);
+                    float spatialWeight = exp(-distSq / twoSigmaSq);
 
-                // Bilateral weights: geometry preservation (normal & depth)
-                // Relax normal weight for rough surfaces to allow blurring across curves
-                float normalPower = lerp(6.0, 0.1, roughness); 
-                float normalWeight = pow(max(0.0, dot(centerNormal, sampleNorm)), normalPower);
+                    float3 sampleRefl = inReflection.Load(int3(x, y, 0)).rgb;
+                    float3 sampleNorm = inNormal.Load(int3(x, y, 0)).rgb * 2.0 - 1.0;
+                    float sampleDepth = inDepth.Load(int3(x, y, 0)).r;
 
-                // Depth weight prevents bleeding across distinct geometry depth edges
-                float depthDiff = abs(centerDepth - sampleDepth);
-                float depthFactor = lerp(80.0, 5.0, roughness);
-                float depthWeight = exp(-depthDiff * depthFactor);
+                    float normalPower = lerp(6.0, 0.5, roughness);
+                    float normalWeight = pow(max(0.0, dot(centerNormal, sampleNorm)), normalPower);
 
-                float w = spatialWeight * normalWeight * depthWeight;
+                    float depthDiff = abs(centerDepth - sampleDepth);
+                    float depthFactor = lerp(80.0, 10.0, roughness);
+                    float depthWeight = exp(-depthDiff * depthFactor);
 
-                blurredReflection += sampleRefl * w;
-                totalWeight += w;
+                    float w = spatialWeight * normalWeight * depthWeight;
+
+                    blurredReflection += sampleRefl * w;
+                    totalWeight += w;
+                }
             }
-        }
 
-        if (totalWeight > 0.0)
-        {
-            blurredReflection /= totalWeight;
-        }
+            if (totalWeight > 0.0)
+            {
+                blurredReflection /= totalWeight;
+            }
 
-        // Blend factor scales smoothly with roughness
-        float blendFactor = saturate(roughness / 0.8);
-        finalReflection = lerp(reflection.rgb, blurredReflection, blendFactor);
+            float blendFactor = saturate(roughness / 0.6);
+            finalReflection = lerp(reflection.rgb, blurredReflection, blendFactor);
+        }
     }
 
     // Composition finale
     float3 color = directColor.rgb + finalReflection;
 
     // Si le menu ImGui est ouvert (TAB), appliquer un effet de flou cinématographique + assombrissement de l'arrière-plan
-    if (push.isMenuOpen != 0)
+    if (isMenuOpen)
     {
         float3 blurredBg = float3(0.0);
         float totalBlurWeight = 0.0;
@@ -113,7 +109,7 @@ void main(uint3 threadId : SV_DispatchThreadID)
                 float w = exp(-distSq / 32.0);
 
                 float3 dCol = inDirectColor.Load(int3(x, y, 0)).rgb;
-                float3 rCol = inReflection.Load(int3(x, y, 0)).rgb;
+                float3 rCol = enableReflections ? inReflection.Load(int3(x, y, 0)).rgb : float3(0.0);
                 blurredBg += (dCol + rCol) * w;
                 totalBlurWeight += w;
             }

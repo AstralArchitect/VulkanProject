@@ -45,3 +45,11 @@ struct alignas(16) InstanceData {
     uint32_t uvOffsetWords;
     uint32_t normalOffsetWords;
 };
+
+struct Light {
+    alignas(16) glm::vec4 posOrDir;
+    alignas(16) glm::vec4 colorAndRadius;
+    uint32_t isSun;
+    float range;
+    glm::vec2 _padding;
+};

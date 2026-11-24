@@ -19,6 +19,7 @@ class TextureManager {
         ~TextureManager() = default;
 
         void init(vk::raii::Device& device, vk::raii::PhysicalDevice& physicalDevice, vk::raii::CommandPool& commandPool, vk::raii::Queue& graphicsQueue);
+        void cleanup();
         uint32_t loadTexture(const tinygltf::Model& texture, int textureIndex, const std::string& modelPath, bool isSRGB = true);
 
         const vk::raii::DescriptorSetLayout& getDescriptorSetLayout() const { return descriptorSetLayout; }

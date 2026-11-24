@@ -77,12 +77,17 @@ public:
     float getRoughness() const { return roughness_factor; }
     float getTransmission() const { return transmission_factor; }
     glm::vec3 getEmissive() const { return glm::vec3(emissive_factor[0], emissive_factor[1], emissive_factor[2]); }
+    void setEmissive(const glm::vec3& emissive) {
+        emissive_factor[0] = emissive.x;
+        emissive_factor[1] = emissive.y;
+        emissive_factor[2] = emissive.z;
+    }
     uint32_t getActiveAttributes() const { return features; }
 };
 
 class GltfPrimitive {
 public:
-    GltfPrimitive(const tinygltf::Model& root, uint32_t primfirstIndex, uint32_t primIndexCount, uint32_t primVertexCount, vk::DeviceSize primByteOffset, tinygltf::Material material, bool hasNormals, vk::VertexInputBindingDescription2EXT binding, std::vector<vk::VertexInputAttributeDescription2EXT> attributes, TextureManager& textureManager, const std::string& modelPath);
+    GltfPrimitive(const tinygltf::Model& root, uint32_t primfirstIndex, uint32_t primIndexCount, uint32_t primVertexCount, vk::DeviceSize primByteOffset, tinygltf::Material material, bool hasNormals, vk::VertexInputBindingDescription2EXT binding, std::vector<vk::VertexInputAttributeDescription2EXT> attributes, TextureManager& textureManager, const std::string& modelPath, glm::vec3 primLocalCenter, float primLocalRadius);
 
     void draw(vk::raii::CommandBuffer& commandBuffer, vk::raii::PipelineLayout& pipelineLayout, vk::raii::Buffer& globalVertexBuffer, glm::mat4 modelMatrix, glm::mat4 prevModelMatrix) const;
 
@@ -109,6 +114,9 @@ public:
         return 0;
     }
     const GltfMaterial& getMaterial() const { return material; }
+    GltfMaterial& getMaterialMutable() { return material; }
+    glm::vec3 getLocalCenter() const { return localCenter; }
+    float getLocalRadius() const { return localRadius; }
 
 private:
     GltfMaterial material;
@@ -119,6 +127,8 @@ private:
     uint32_t vertexCount;
     vk::VertexInputBindingDescription2EXT vertexBindingDescription;
     std::vector<vk::VertexInputAttributeDescription2EXT> vertexAttributeDescriptions;
+    glm::vec3 localCenter{0.0f};
+    float localRadius = 0.0f;
 };
 
 class GltfMesh {
@@ -152,6 +162,7 @@ public:
     }
 
     const std::vector<GltfPrimitive>& getPrimitives() const { return primitives; }
+    std::vector<GltfPrimitive>& getPrimitivesMutable() { return primitives; }
     uint32_t getPrimitiveInstanceCount() const { return primitives.size(); }
 private:
     std::vector<GltfPrimitive> primitives;
@@ -196,6 +207,8 @@ public:
                             vk::DeviceAddress iAddr,
                             bool isSkinned,
                             glm::mat4 rootTransform) const ;
+
+    void collectEmissiveLights(std::vector<Light>& outLights, glm::mat4 parentMatrix, bool isSkinned, glm::mat4 rootTransform) const;
 
     uint32_t getMeshInstanceCount() const {
         uint32_t count = mesh ? 1 : 0;
@@ -361,6 +374,14 @@ public:
         }
     }
 
+    void collectEmissiveLights(std::vector<Light>& outLights) const {
+        bool isSkinned = !skeletons.empty();
+        glm::mat4 rootMatrix = modelTransform * staticTransform;
+        for (const auto& node : rootNodes) {
+            node.collectEmissiveLights(outLights, rootMatrix, isSkinned, rootMatrix);
+        }
+    }
+
     uint32_t getMeshInstanceCount() const {
         uint32_t count = 0;
         for (auto& node : rootNodes) {
@@ -385,6 +406,14 @@ public:
     void setStaticTransform(glm::mat4 transform) {
         if (staticTransform != glm::mat4(1.f)) throw std::runtime_error("Cannot modify static transform twice");
         staticTransform = transform; 
+    }
+
+    void setEmissive(const glm::vec3& emissive) {
+        for (auto& mesh : meshes) {
+            for (auto& prim : mesh.getPrimitivesMutable()) {
+                prim.getMaterialMutable().setEmissive(emissive);
+            }
+        }
     }
 
     void updateAnimation(uint32_t index, float time, bool loop = true);
