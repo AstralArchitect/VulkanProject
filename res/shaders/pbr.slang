@@ -1,4 +1,5 @@
 #include "compute/cloud_common.slang"
+#include "rt_common.slang"
 
 struct VSInput {
     [[vk::location(0)]] float3 inPos;
@@ -13,53 +14,6 @@ struct VSOutput {
     float3 fragNormal;
     float2 fragTexCoord;
 };
-
-struct CameraUBO {
-    float4x4 view;
-    float4x4 proj;
-    float4x4 prevViewProj;
-    float4 camPos;
-    float time;
-    float4 sunDir;
-    float4 sunColor;
-    //graphsim settings
-    uint enableReflections;
-    uint enableRtao;
-    uint lightCount;
-    uint frameCounter;
-    float4x4 invViewProj;
-};
-
-struct Light {
-    float4 posOrDir;
-    float4 colorAndRadius;
-    uint isSun;
-    float range;
-    float2 _padding;
-};
-
-struct InstanceData {
-    float *vertexBuffer;
-    uint *indexBuffer;
-    float4 baseColor;
-    float4 emissiveColor;
-    float metallic;
-    float roughness;
-    float transmission;
-    uint materialID;
-    uint activeAttributes;
-    uint vertexStrideWords;
-    uint uvOffsetWords;
-    uint normalOffsetWords;
-};
-
-[vk::binding(1, 1)] Sampler2D globalTextures[100];
-
-[vk::binding(0, 0)] ConstantBuffer<CameraUBO> camera;
-[vk::binding(1, 0)] RaytracingAccelerationStructure accelerationStructure;
-[vk::binding(2, 0)] StructuredBuffer<InstanceData> instanceDataBuffer;
-[vk::binding(3, 0)] SamplerCube prefilteredSkyMap;
-[vk::binding(4, 0)] StructuredBuffer<Light> lightsBuffer;
 
 struct ModelPushConstants {
     float4x4 model;
@@ -95,12 +49,11 @@ VSOutput vertMain(VSInput input) {
 static const float constant = 1.0f;
 static const float linear = 0.09f;
 static const float quadratic = 0.032f;
-static const float PI = 3.14159265359;
 static const float EPSILON = 0.001f;
 static const int SHADOW_CONE_SAMPLES = 1;
 static const int MAX_ACTIVE_LIGHTS = 10;
 static const float SUN_CONE_ANGLE = 0.00465f; // ~0.27° (demi-angle réel du soleil sur Terre)
-static const float rtaoMaxDist = 3.0;
+static const float rtaoMaxDist = 50.0;
 
 static const float ENVIRONMENT_INTENSITY = 1;
 
@@ -113,11 +66,6 @@ float calculateAttenuation(float3 pos1, float3 pos2) {
 float3 fresnelSchlick(float cosTheta, float3 F0)
 {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
-}
-
-float3 fresnelSchlickRoughness(float cosTheta, float3 F0, float roughness)
-{
-    return F0 + (max(float3(1.0 - roughness, 1.0 - roughness, 1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
 float DistributionGGX(float3 N, float3 H, float roughness)
@@ -173,15 +121,14 @@ float3 sampleCosineHemisphere(float2 u) {
     return float3(x, y, z);
 }
 
-
-float calculate_rtao(float3 P, float3 N, inout uint seed) {
+float3 calculate_gi(float3 P, float3 N, inout uint seed) {
     if (camera.enableRtao == 0) {
         return 1.0;
     }
     float3 T, B;
     getTangentSpace(N, T, B);
 
-    float accumulatedVisibility = 0.0;
+    float3 accumulatedIndirectDiffuse = float3(0.0);
     const int rtaoSamples = 1;
 
     float2 u = float2(next_rand(seed), next_rand(seed));
@@ -203,13 +150,48 @@ float calculate_rtao(float3 P, float3 N, inout uint seed) {
     while (rq.Proceed()) {}
 
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+        uint instanceID = rq.CommittedRayInstanceCustomIndex() + rq.CommittedGeometryIndex();
+        uint primIndex = rq.CommittedPrimitiveIndex();
+        float2 bary = rq.CommittedTriangleBarycentrics();
+
         float hitT = rq.CommittedRayT();
-        accumulatedVisibility += saturate(hitT / rtaoMaxDist);
+        float3 hitPos = ray.Origin + hitT * ray.Direction;
+
+        InstanceData inst = instanceDataBuffer[instanceID];
+
+        float3 hitAlbedo;
+        if ((inst.activeAttributes & 1u) != 0u) {
+            float2 uv = intersection_uv(instanceID, primIndex, bary);
+            // Passe le mip à 3.0 ou 4.0 si tes textures ont des mipmaps (meilleur cache + moins de bruit)
+            hitAlbedo = globalTextures[inst.materialID].SampleLevel(uv, 0).rgb;
+        } else {
+            hitAlbedo = inst.baseColor.rgb;
+        }
+
+        float3 hitColor;
+        if ((inst.activeAttributes & 4u) != 0u) {
+            float3 hitN = intersection_normal(instanceID, primIndex, bary);
+            if (dot(hitN, ray.Direction) > 0.0) {
+                hitN = -hitN;
+            }
+            hitColor = shadeReflectionHit(hitPos, hitN, hitAlbedo, inst.metallic, inst.emissiveColor.rgb);
+        } else {
+            hitColor = hitAlbedo + inst.emissiveColor.rgb;
+        }
+
+        // Anti-firefly (plus strict que sur les reflets car la GI diffuse à 1 spp est très sensible)
+        float max_radiance = 10.0;
+        float lum = dot(hitColor, float3(0.2126, 0.7152, 0.0722));
+        if (lum > max_radiance) {
+            hitColor *= max_radiance / max(lum, 0.001);
+        }
+
+        accumulatedIndirectDiffuse += hitColor;
     } else {
-        accumulatedVisibility += 1.0;
+        accumulatedIndirectDiffuse += prefilteredSkyMap.SampleLevel(dir, 5.0).rgb;
     }
 
-    return accumulatedVisibility;
+    return accumulatedIndirectDiffuse;
 }
 
 
@@ -266,96 +248,6 @@ float3 shadow_intensity(float3 P, float3 N, float3 lightDir, float maxDist)
     return 1.0 - lightTransmissionColor;
 }
 
-float2 intersection_uv(uint instanceID, uint primIndex, float2 barycentric) {
-    InstanceData inst = instanceDataBuffer[instanceID];
-
-    uint i0 = inst.indexBuffer[primIndex * 3 + 0];
-    uint i1 = inst.indexBuffer[primIndex * 3 + 1];
-    uint i2 = inst.indexBuffer[primIndex * 3 + 2];
-
-    uint base0 = i0 * inst.vertexStrideWords + inst.uvOffsetWords;
-    uint base1 = i1 * inst.vertexStrideWords + inst.uvOffsetWords;
-    uint base2 = i2 * inst.vertexStrideWords + inst.uvOffsetWords;
-
-    float2 uv0 = float2(inst.vertexBuffer[base0], inst.vertexBuffer[base0 + 1]);
-    float2 uv1 = float2(inst.vertexBuffer[base1], inst.vertexBuffer[base1 + 1]);
-    float2 uv2 = float2(inst.vertexBuffer[base2], inst.vertexBuffer[base2 + 1]);
-
-    float3 bary = float3(1.0 - barycentric.x - barycentric.y, barycentric.x, barycentric.y);
-    return uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
-}
-
-float3 intersection_normal(uint instanceID, uint primIndex, float2 barycentric) {
-    InstanceData inst = instanceDataBuffer[instanceID];
-
-    // Les indices des 3 sommets du triangle
-    uint i0 = inst.indexBuffer[primIndex * 3 + 0];
-    uint i1 = inst.indexBuffer[primIndex * 3 + 1];
-    uint i2 = inst.indexBuffer[primIndex * 3 + 2];
-
-    // Calcule des positions mémoire de base pour la normale de chaque sommet
-    uint base0 = i0 * inst.vertexStrideWords + inst.normalOffsetWords;
-    uint base1 = i1 * inst.vertexStrideWords + inst.normalOffsetWords;
-    uint base2 = i2 * inst.vertexStrideWords + inst.normalOffsetWords;
-
-    // Lecture des composantes X, Y, Z pour chaque normale
-    float3 n0 = float3(inst.vertexBuffer[base0], inst.vertexBuffer[base0 + 1], inst.vertexBuffer[base0 + 2]);
-    float3 n1 = float3(inst.vertexBuffer[base1], inst.vertexBuffer[base1 + 1], inst.vertexBuffer[base1 + 2]);
-    float3 n2 = float3(inst.vertexBuffer[base2], inst.vertexBuffer[base2 + 1], inst.vertexBuffer[base2 + 2]);
-
-    // Interpolation à l'aide des coordonnées barycentriques
-    float3 bary = float3(1.0 - barycentric.x - barycentric.y, barycentric.x, barycentric.y);
-    return normalize(n0 * bary.x + n1 * bary.y + n2 * bary.z);
-}
-
-uint pcg_hash(uint seed) {
-    uint state = seed * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-float next_rand(inout uint seed) {
-    seed = pcg_hash(seed);
-    return float(seed) / 4294967296.0;
-}
-
-uint init_rand(uint x, uint y, float time) {
-    uint frameCounter = uint(time * 60.0);
-    uint seed = x + y * 1973u + frameCounter * 9277u;
-    seed = (seed ^ 61) ^ (seed >> 16);
-    seed *= 9;
-    seed = seed ^ (seed >> 4);
-    seed *= 0x27d4eb2d;
-    seed = seed ^ (seed >> 15);
-    return seed;
-}
-
-float3 ImportanceSampleGGX(float2 Xi, float roughness) {
-    float alpha = roughness * roughness;
-    float alpha2 = alpha * alpha;
-
-    float phi = 2.0 * PI * Xi.x;
-    float cosTheta = sqrt(max((1.0 - Xi.y) / (1.0 + (alpha2 - 1.0) * Xi.y), 0.0));
-    float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
-
-    float3 H;
-    H.x = sinTheta * cos(phi);
-    H.y = sinTheta * sin(phi);
-    H.z = cosTheta;
-
-    return H;
-}
-
-void getTangentSpace(float3 N, out float3 T, out float3 B) {
-    float3 up = abs(N.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
-    T = normalize(cross(up, N));
-    B = cross(N, T);
-}
-
-float3 orient_to_world(float3 H_local, float3 N, float3 T, float3 B) {
-    return H_local.x * T + H_local.y * B + H_local.z * N;
-}
-
 float3 sampleCone(float3 L, float coneAngle, inout uint seed) {
     if (coneAngle <= 0.0) {
         return L;
@@ -373,7 +265,7 @@ float3 sampleCone(float3 L, float coneAngle, inout uint seed) {
     return normalize(orient_to_world(offset, L, T, B));
 }
 
-float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float roughnessFactor, float transmission, float3 emission, inout uint seed, out float outSkyVisibility, int numShadowSamples = SHADOW_CONE_SAMPLES) {
+float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float roughnessFactor, float transmission, float3 emission, inout uint seed, out float3 gi, int numShadowSamples = SHADOW_CONE_SAMPLES) {
     float3 V = normalize(camera.camPos.xyz - P);
 
     int topIdx[MAX_ACTIVE_LIGHTS];
@@ -479,18 +371,14 @@ float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float 
         }
     }
 
-    float skyVisibility = calculate_rtao(P, N, seed);
-    outSkyVisibility = skyVisibility;
-
-    // Calcul irradiance
-    float3 irradiance = prefilteredSkyMap.SampleLevel(N, 6.0).rgb;
+    gi = calculate_gi(P, N, seed);
     
     // Calcul PBR Diffus
     float3 F0_amb = lerp(float3(0.04), albedoFactor, metallicFactor);
     float3 F_amb = fresnelSchlickRoughness(max(dot(N, V), 0.0), F0_amb, roughnessFactor);
     float3 kS_amb = F_amb;
     float3 kD_amb = (float3(1.0) - kS_amb) * (1.0 - metallicFactor);
-    float3 ambientDiffuse = kD_amb * albedoFactor * irradiance * skyVisibility;
+    float3 ambientDiffuse = kD_amb * albedoFactor * gi;
 
     return Lo + ambientDiffuse + emission;
 }
@@ -519,7 +407,7 @@ FragmentOutput fragMain(VSOutput vertIn) : SV_TARGET {
 
     float4 color;
     float3 P = vertIn.fragPos;
-    uint seed = init_rand(uint(vertIn.pos.x), uint(vertIn.pos.y), camera.time);
+    uint seed = init_rand(uint(vertIn.pos.x), uint(vertIn.pos.y), uint(camera.time * 1000.0f));
 
     if ((push.activeAttributes & 4u) != 0u) {
         float3 albedoFactor;
@@ -544,12 +432,12 @@ FragmentOutput fragMain(VSOutput vertIn) : SV_TARGET {
 
         float3 N = normalize(vertIn.fragNormal);
 
-        float skyVisibility = 1.0;
-        color = float4(pbr(P, N, albedoFactor, metallicFactor, roughnessFactor, push.transmissionFactor, push.emissiveColor.rgb, seed, skyVisibility, SHADOW_CONE_SAMPLES), 1.f);
+        float3 gi = float3(1.0);
+        color = float4(pbr(P, N, albedoFactor, metallicFactor, roughnessFactor, push.transmissionFactor, push.emissiveColor.rgb, seed, gi, SHADOW_CONE_SAMPLES), 1.f);
 
         output.directColor = color;
         output.albedoMetallic = float4(albedoFactor, metallicFactor);
-        output.normal = float4(N * 0.5 + 0.5, skyVisibility);
+        output.normal = float4(N * 0.5 + 0.5, gi.x);
         output.roughness = float4(roughnessFactor, 0.0, 0.0, 0.0);
         output.rayLength = float4(10000.0, 0.0, 0.0, 0.0);
         
