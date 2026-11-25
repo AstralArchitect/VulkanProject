@@ -30,6 +30,7 @@ cpp_sources = [
     cpp_dir + 'text_manager.cc',
     cpp_dir + 'camera.cpp',
     cpp_dir + 'ffx-mgr.cc',
+    cpp_dir + 'modular_denoiser_backend.cc',
     cpp_dir + 'jolt_physics.cc',
     cpp_dir + 'skin.cc',
     cpp_dir + 'sun_calc.cc',
@@ -50,13 +51,31 @@ imgui_dep = dependency('imgui')
 
 nlohmann_json_dep = dependency('nlohmann_json', required: true)
 
+dxc = find_program('dxc', required: true)
+cmake = import('cmake')
+nrd_opts = cmake.subproject_options()
+nrd_opts.add_cmake_defines({
+    'NRD_STATIC_LIBRARY': 'ON',
+    'NRD_EMBEDS_DXIL_SHADERS': 'OFF',
+    'NRD_EMBEDS_DXBC_SHADERS': 'OFF',
+    'NRD_EMBEDS_SPIRV_SHADERS': 'ON',
+    'NRD_SUPPORTS_QUAD_INTRINSICS': 'OFF',
+    'SHADERMAKE_TOOL': 'OFF',
+    'SHADERMAKE_FIND_DXC': 'OFF',
+    'SHADERMAKE_FIND_DXC_VK': 'ON',
+    'SHADERMAKE_DXC_VK_PATH': dxc.full_path(),
+})
+nrd_proj = cmake.subproject('nrd', options: nrd_opts)
+nrd_dep = nrd_proj.dependency('NRD')
+nrd_shader_inc = meson.project_source_root() / 'subprojects/nrd/Shaders'
+
 include_dir = include_directories('Include')
 
 executable(
     'main',
     sources: sources,
     include_directories: include_dir,
-    dependencies: [vulkan_dep, glfw_dep, glm_dep, tinygltf_dep, jolt_dep, imgui_dep, nlohmann_json_dep],
+    dependencies: [vulkan_dep, glfw_dep, glm_dep, tinygltf_dep, jolt_dep, imgui_dep, nlohmann_json_dep, nrd_dep],
 )
 
 slangc = find_program('slangc', required: true)
@@ -65,10 +84,11 @@ custom_target(
     'compile_slang_shader',
     input: 'res/shaders/pbr.slang',
     output: 'shader.spv',
-    depend_files: files('res/shaders/compute/cloud_common.slang'),
+    depend_files: files('res/shaders/compute/cloud_common.slang', 'res/shaders/rt_common.slang'),
     command: [
         slangc,
         '@INPUT@',
+        '-I', nrd_shader_inc,
         '-target', 'spirv',
         '-profile', 'spirv_1_4',
         '-emit-spirv-directly',
@@ -105,6 +125,7 @@ custom_target(
     command: [
         slangc,
         '@INPUT@',
+        '-I', nrd_shader_inc,
         '-target', 'spirv',
         '-profile', 'spirv_1_4',
         '-emit-spirv-directly',
@@ -119,9 +140,30 @@ custom_target(
     'compile_slang_reflections',
     input: 'res/shaders/compute/reflections.slang',
     output: 'reflections.spv',
+    depend_files: files('res/shaders/rt_common.slang'),
     command: [
         slangc,
         '@INPUT@',
+        '-I', nrd_shader_inc,
+        '-target', 'spirv',
+        '-profile', 'spirv_1_4',
+        '-emit-spirv-directly',
+        '-fvk-use-entrypoint-name',
+        '-entry', 'main',
+        '-o', '@OUTPUT@',
+    ],
+    build_by_default: true,
+)
+
+custom_target(
+    'compile_slang_gi',
+    input: 'res/shaders/compute/gi.slang',
+    output: 'gi.spv',
+    depend_files: files('res/shaders/rt_common.slang'),
+    command: [
+        slangc,
+        '@INPUT@',
+        '-I', nrd_shader_inc,
         '-target', 'spirv',
         '-profile', 'spirv_1_4',
         '-emit-spirv-directly',

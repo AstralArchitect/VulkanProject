@@ -10,13 +10,6 @@
 
 static const float ROUGHNESS_CUTOFF = 0.72;
 
-float3 reconstructWorldPos(int2 pixel, float depth, uint2 screenSize) {
-    float2 uv = (float2(pixel) + 0.5) / float2(screenSize);
-    float2 ndc = uv * 2.0 - 1.0;
-    float4 worldPos = mul(camera.invViewProj, float4(ndc, depth, 1.0));
-    return worldPos.xyz / worldPos.w;
-}
-
 // Exécution en demi-résolution (1 rayon par bloc 2x2 avec cycle temporel sur 4 frames)
 // Le denoiser FidelityFX reconstruit la pleine résolution 4K temporellement.
 [shader("compute")]

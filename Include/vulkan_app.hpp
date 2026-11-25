@@ -29,7 +29,8 @@ import vulkan_hpp;
 
 #include "camera.hpp"
 
-#include "ffx-mgr.hh"
+#include "render_targets.hh"
+#include "reconstruction_backend.hh"
 
 #include "physics_world.hpp"
 
@@ -141,36 +142,21 @@ private:
   TextureManager textureManager;
   std::unique_ptr<SkinMgr> skinMgr;
 
-  vk::raii::Image depthImage = nullptr;
-  vk::raii::DeviceMemory depthImageMemory = nullptr;
-  vk::raii::ImageView depthImageView = nullptr;
+  RenderTargets renderTargets;
+  std::unique_ptr<IReconstructionBackend> reconstructionBackend;
+  FrameContext currentFrameContext{};
 
-  // Render images (reflect, normals, roughness, motion vecotr, ray length)
-  vk::raii::Image renderImages[5] = {nullptr, nullptr, nullptr, nullptr,
-                                     nullptr};
-  vk::raii::DeviceMemory renderImagesMemory[5] = {nullptr, nullptr, nullptr,
-                                                  nullptr, nullptr};
-  vk::raii::ImageView renderImagesView[5] = {nullptr, nullptr, nullptr, nullptr,
-                                             nullptr};
-
-  vk::raii::DescriptorPool compositionDescriptorPool = nullptr;
-  vk::raii::DescriptorSetLayout compositionDescriptorSetLayout = nullptr;
-  vk::raii::PipelineLayout compositionPipelineLayout = nullptr;
-  vk::raii::Pipeline compositionPipeline = nullptr;
-  std::vector<vk::raii::DescriptorSet> compositionDescriptorSets;
-
-  vk::raii::Image reflectionImage = nullptr;
-  vk::raii::DeviceMemory reflectionImageMemory = nullptr;
-  vk::raii::ImageView reflectionImageView = nullptr;
   vk::raii::DescriptorPool reflectionDescriptorPool = nullptr;
   vk::raii::DescriptorSetLayout reflectionDescriptorSetLayout = nullptr;
   vk::raii::PipelineLayout reflectionPipelineLayout = nullptr;
   vk::raii::Pipeline reflectionPipeline = nullptr;
   vk::raii::DescriptorSet reflectionDescriptorSet = nullptr;
 
-  vk::raii::Image colorImage = nullptr;
-  vk::raii::DeviceMemory colorImageMemory = nullptr;
-  vk::raii::ImageView colorImageView = nullptr;
+  vk::raii::DescriptorPool giDescriptorPool = nullptr;
+  vk::raii::DescriptorSetLayout giDescriptorSetLayout = nullptr;
+  vk::raii::PipelineLayout giPipelineLayout = nullptr;
+  vk::raii::Pipeline giPipeline = nullptr;
+  vk::raii::DescriptorSet giDescriptorSet = nullptr;
 
   VulkanUtils::BackgroundTexture backgroundTexture;
 
@@ -208,8 +194,6 @@ private:
   std::vector<void *> lightBuffersMapped;
 
   uint32_t frameIndex = 0;
-
-  FFXMgr *ffxMgr = nullptr;
 
   // Méthodes d'initialisation
   void initWindow();
@@ -279,14 +263,10 @@ private:
   void createDescriptorPool();
   void createDescriptorSets();
 
-  void createDepthResources();
-
-  void createRenderResources();
+  void createRenderTargets();
   void createReflectionResources();
-  void createCompositionResources();
-  void updateCompositionDescriptorSet(uint32_t imageIndex, uint32_t frameIndex);
-
-  void initFfx();
+  void createGIResources();
+  void initReconstructionBackend();
 
   void loadModels();
 
@@ -319,7 +299,6 @@ private:
   void generateMipmaps(vk::raii::CommandBuffer &commandBuffer,
                        vk::raii::Image &image, vk::Format imageFormat,
                        int32_t texWidth, int32_t texHeight, uint32_t mipLevels);
-  void createColorResources();
 
   [[nodiscard]] vk::raii::ShaderModule
   createShaderModule(const std::vector<char> &code) const;

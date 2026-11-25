@@ -5,7 +5,7 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include "vulkan_app.hpp"
-#include "ffx-mgr.hh"
+#include "modular_denoiser_backend.hh"
 
 #include "vulkan_utils.hpp"
 
@@ -197,12 +197,10 @@ void VulkanApp::initVulkan()
 
     createLightBuffers();
     createUniformBuffers();
-    createColorResources();
-    createDepthResources();
-    createRenderResources();
+    createRenderTargets();
     createReflectionResources();
-    initFfx();
-    createCompositionResources();
+    createGIResources();
+    initReconstructionBackend();
     createBackgroundTexture();
 
     createDescriptorPool();
@@ -462,61 +460,6 @@ void VulkanApp::createDescriptorSetLayout()
 
     vk::DescriptorSetLayoutCreateInfo layoutInfo{.bindingCount = static_cast<uint32_t>(bindings.size()), .pBindings = bindings.data()};
     descriptorSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
-}
-
-void VulkanApp::initFfx() {
-    ffxMgr = new FFXMgr(device, physicalDevice, commandPool, swapChainExtent.width, swapChainExtent.height);
-
-    vk::CommandBufferAllocateInfo allocInfo{.commandPool = *commandPool,
-                                            .level = vk::CommandBufferLevel::ePrimary,
-                                            .commandBufferCount = 1};
-    vk::raii::CommandBuffer cmd = std::move(device.allocateCommandBuffers(allocInfo).front());
-    cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-
-    auto transition_to_general = [&](const vk::raii::Image& image, vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor) {
-        vk::ImageMemoryBarrier2 barrier = {
-            .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
-            .srcAccessMask = {},
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-            .oldLayout = vk::ImageLayout::eUndefined,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = *image,
-            .subresourceRange = {.aspectMask = aspect,
-                                 .baseMipLevel = 0, .levelCount = 1,
-                                 .baseArrayLayer = 0, .layerCount = 1}};
-        vk::DependencyInfo dependency_info = {
-            .dependencyFlags = {}, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier};
-        cmd.pipelineBarrier2(dependency_info);
-    };
-
-    transition_to_general(ffxMgr->images.ffxReprojectedRadianceImage);
-    transition_to_general(ffxMgr->images.ffxReprojectedVarianceImage);
-
-    transition_to_general(ffxMgr->images.ffxPrefilteredRadianceImage);
-    transition_to_general(ffxMgr->images.ffxPrefilteredVarianceImage);
-    transition_to_general(ffxMgr->images.ffxFinalVarianceImage);
-    transition_to_general(ffxMgr->images.ffxAverageRadianceImage);
-
-    for (int i = 0; i < 2; i++) {
-        transition_to_general(ffxMgr->images.ffxHistoryRadianceImages[i]);
-        transition_to_general(ffxMgr->images.ffxHistoryDepthImages[i], vk::ImageAspectFlagBits::eDepth);
-        transition_to_general(ffxMgr->images.ffxHistoryNormalImages[i]);
-        transition_to_general(ffxMgr->images.ffxHistoryRoughnessImages[i]);
-        transition_to_general(ffxMgr->images.ffxSampleCountImages[i]);
-    }
-
-    cmd.end();
-    vk::SubmitInfo submitInfo{.commandBufferCount = 1, .pCommandBuffers = &*cmd};
-    graphicsQueue.submit(submitInfo);
-    graphicsQueue.waitIdle();
-
-    //                                 reflection                          normal               roughness            motion vector        ray length
-    ffxMgr->updateReprojDescriptorSets(reflectionImageView, depthImageView, renderImagesView[1], renderImagesView[2], renderImagesView[3], renderImagesView[4]);
-    ffxMgr->updatePrefilDescriptorSets(reflectionImageView, depthImageView, renderImagesView[1], renderImagesView[2]);
-    ffxMgr->updateResolvDescriptorSets(renderImagesView[2]);
 }
 
 void VulkanApp::createGraphicsPipeline()
@@ -996,33 +939,29 @@ void VulkanApp::createUniformBuffers()
     }
 }
 
-void VulkanApp::createDepthResources()
+void VulkanApp::createRenderTargets()
 {
-    vk::Format depthFormat = findDepthFormat();
+    vk::Format colorFormat = findSupportedFormat(
+        {vk::Format::eR16G16B16A16Sfloat, vk::Format::eR8G8B8A8Unorm, vk::Format::eB8G8R8A8Unorm},
+        vk::ImageTiling::eOptimal,
+        vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eSampledImage);
 
-    std::tie(depthImage, depthImageMemory) = VulkanUtils::createImage(device, physicalDevice, swapChainExtent.width, swapChainExtent.height, depthFormat, vk::ImageTiling::eOptimal, vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc, vk::MemoryPropertyFlagBits::eDeviceLocal, msaaSamples);
-    depthImageView = VulkanUtils::createImageView(device, *depthImage, depthFormat, vk::ImageAspectFlagBits::eDepth);
-}
-
-void VulkanApp::createRenderResources()
-{
-    vk::Format renderFormat = findSupportedFormat(
+    vk::Format gbufferFormat = findSupportedFormat(
         {vk::Format::eR16G16B16A16Sfloat, vk::Format::eR8G8B8A8Unorm, vk::Format::eB8G8R8A8Unorm},
         vk::ImageTiling::eOptimal,
         vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eStorageImage);
 
-    vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc;
+    vk::Format depthFormat = findDepthFormat();
 
-    for (int i = 0; i < sizeof(renderImages) / sizeof(vk::raii::Image); i++)
-    {
-        std::tie(renderImages[i], renderImagesMemory[i]) = VulkanUtils::createImage(
-            device, physicalDevice, swapChainExtent.width, swapChainExtent.height,
-            renderFormat, vk::ImageTiling::eOptimal, usage,
-            vk::MemoryPropertyFlagBits::eDeviceLocal, msaaSamples);
-
-        renderImagesView[i] = VulkanUtils::createImageView(
-            device, *(renderImages[i]), renderFormat, vk::ImageAspectFlagBits::eColor);
-    }
+    renderTargets.create(
+        device,
+        physicalDevice,
+        swapChainExtent,
+        swapChainExtent,
+        colorFormat,
+        gbufferFormat,
+        depthFormat,
+        msaaSamples);
 }
 
 void VulkanApp::createReflectionResources()
@@ -1032,23 +971,6 @@ void VulkanApp::createReflectionResources()
     reflectionPipeline = nullptr;
     reflectionPipelineLayout = nullptr;
     reflectionDescriptorSetLayout = nullptr;
-    reflectionImageView = nullptr;
-    reflectionImage = nullptr;
-    reflectionImageMemory = nullptr;
-
-    vk::Format renderFormat = findSupportedFormat(
-        {vk::Format::eR16G16B16A16Sfloat, vk::Format::eR8G8B8A8Unorm, vk::Format::eB8G8R8A8Unorm},
-        vk::ImageTiling::eOptimal,
-        vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eStorageImage);
-
-    std::tie(reflectionImage, reflectionImageMemory) = VulkanUtils::createImage(
-        device, physicalDevice, swapChainExtent.width, swapChainExtent.height,
-        renderFormat, vk::ImageTiling::eOptimal,
-        vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
-        vk::MemoryPropertyFlagBits::eDeviceLocal, vk::SampleCountFlagBits::e1);
-
-    reflectionImageView = VulkanUtils::createImageView(
-        device, *reflectionImage, renderFormat, vk::ImageAspectFlagBits::eColor);
 
     std::array<vk::DescriptorSetLayoutBinding, 6> bindings = {
         vk::DescriptorSetLayoutBinding{.binding = 0, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
@@ -1102,12 +1024,12 @@ void VulkanApp::createReflectionResources()
         .pSetLayouts = &rawLayout};
     reflectionDescriptorSet = std::move(device.allocateDescriptorSets(allocInfo).front());
 
-    vk::DescriptorImageInfo depthInfo{.imageView = *depthImageView, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
-    vk::DescriptorImageInfo albedoInfo{.imageView = *renderImagesView[0], .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
-    vk::DescriptorImageInfo normalInfo{.imageView = *renderImagesView[1], .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
-    vk::DescriptorImageInfo roughnessInfo{.imageView = *renderImagesView[2], .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
-    vk::DescriptorImageInfo outReflInfo{.imageView = *reflectionImageView, .imageLayout = vk::ImageLayout::eGeneral};
-    vk::DescriptorImageInfo outRayLenInfo{.imageView = *renderImagesView[4], .imageLayout = vk::ImageLayout::eGeneral};
+    vk::DescriptorImageInfo depthInfo{.imageView = *renderTargets.depth.view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo albedoInfo{.imageView = *renderTargets.albedoMetallic.view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo normalInfo{.imageView = *renderTargets.normal.view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo roughnessInfo{.imageView = *renderTargets.roughness.view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo outReflInfo{.imageView = *renderTargets.rawSpecular.view, .imageLayout = vk::ImageLayout::eGeneral};
+    vk::DescriptorImageInfo outRayLenInfo{.imageView = *renderTargets.rayLength.view, .imageLayout = vk::ImageLayout::eGeneral};
 
     std::array<vk::WriteDescriptorSet, 6> writes = {
         vk::WriteDescriptorSet{.dstSet = *reflectionDescriptorSet, .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &depthInfo},
@@ -1120,94 +1042,96 @@ void VulkanApp::createReflectionResources()
     device.updateDescriptorSets(writes, nullptr);
 }
 
-void VulkanApp::createCompositionResources()
+void VulkanApp::createGIResources()
 {
-    // Clean up existing resources in the correct RAII order (sets then pool)
-    compositionDescriptorSets.clear();
-    compositionDescriptorPool = nullptr;
-    compositionPipeline = nullptr;
-    compositionPipelineLayout = nullptr;
-    compositionDescriptorSetLayout = nullptr;
+    giDescriptorSet = nullptr;
+    giDescriptorPool = nullptr;
+    giPipeline = nullptr;
+    giPipelineLayout = nullptr;
+    giDescriptorSetLayout = nullptr;
 
     std::array<vk::DescriptorSetLayoutBinding, 6> bindings = {
-        vk::DescriptorSetLayoutBinding{
-            .binding = 0,
-            .descriptorType = vk::DescriptorType::eSampledImage,
-            .descriptorCount = 1,
-            .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        vk::DescriptorSetLayoutBinding{
-            .binding = 1,
-            .descriptorType = vk::DescriptorType::eSampledImage,
-            .descriptorCount = 1,
-            .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        vk::DescriptorSetLayoutBinding{
-            .binding = 2,
-            .descriptorType = vk::DescriptorType::eSampledImage,
-            .descriptorCount = 1,
-            .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        vk::DescriptorSetLayoutBinding{
-            .binding = 3,
-            .descriptorType = vk::DescriptorType::eSampledImage,
-            .descriptorCount = 1,
-            .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        vk::DescriptorSetLayoutBinding{
-            .binding = 4,
-            .descriptorType = vk::DescriptorType::eStorageImage,
-            .descriptorCount = 1,
-            .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        vk::DescriptorSetLayoutBinding{
-            .binding = 5,
-            .descriptorType = vk::DescriptorType::eSampledImage,
-            .descriptorCount = 1,
-            .stageFlags = vk::ShaderStageFlagBits::eCompute}};
+        vk::DescriptorSetLayoutBinding{.binding = 0, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 1, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 2, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 3, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 4, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 5, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}
+    };
 
     vk::DescriptorSetLayoutCreateInfo layoutInfo{
         .bindingCount = static_cast<uint32_t>(bindings.size()),
         .pBindings = bindings.data()};
-    compositionDescriptorSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
+    giDescriptorSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
 
-    vk::PushConstantRange pushConstantRange{
-        .stageFlags = vk::ShaderStageFlagBits::eCompute,
-        .offset = 0,
-        .size = sizeof(uint32_t)};
+    std::array<vk::DescriptorSetLayout, 3> setLayouts = {
+        *descriptorSetLayout,                     // Set 0 (Caméra, TLAS, InstanceData, Sky, Lights)
+        *textureManager.getDescriptorSetLayout(), // Set 1 (Textures bindless)
+        *giDescriptorSetLayout                    // Set 2 (G-Buffer + sorties GI)
+    };
 
     vk::PipelineLayoutCreateInfo pipelineLayoutInfo{
-        .setLayoutCount = 1,
-        .pSetLayouts = &(*compositionDescriptorSetLayout),
-        .pushConstantRangeCount = 1,
-        .pPushConstantRanges = &pushConstantRange};
-    compositionPipelineLayout = vk::raii::PipelineLayout(device, pipelineLayoutInfo);
+        .setLayoutCount = static_cast<uint32_t>(setLayouts.size()),
+        .pSetLayouts = setLayouts.data()};
+    giPipelineLayout = vk::raii::PipelineLayout(device, pipelineLayoutInfo);
 
-    vk::raii::ShaderModule shaderModule = VulkanUtils::createShaderModule(VulkanUtils::readFile("builddir/composition.spv"), device);
+    vk::raii::ShaderModule shaderModule = VulkanUtils::createShaderModule(VulkanUtils::readFile("builddir/gi.spv"), device);
     vk::ComputePipelineCreateInfo pipelineInfo{
         .stage = vk::PipelineShaderStageCreateInfo{
             .stage = vk::ShaderStageFlagBits::eCompute,
             .module = *shaderModule,
             .pName = "main"},
-        .layout = *compositionPipelineLayout};
-    compositionPipeline = vk::raii::Pipeline(device, nullptr, pipelineInfo);
+        .layout = *giPipelineLayout};
+    giPipeline = vk::raii::Pipeline(device, nullptr, pipelineInfo);
 
-    uint32_t swapChainImageCount = static_cast<uint32_t>(swapChainImageViews.size());
     std::array<vk::DescriptorPoolSize, 2> poolSizes = {
-        vk::DescriptorPoolSize{
-            .type = vk::DescriptorType::eSampledImage,
-            .descriptorCount = swapChainImageCount * 5},
-        vk::DescriptorPoolSize{
-            .type = vk::DescriptorType::eStorageImage,
-            .descriptorCount = swapChainImageCount * 1}};
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eSampledImage, .descriptorCount = 3},
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eStorageImage, .descriptorCount = 3}
+    };
     vk::DescriptorPoolCreateInfo poolInfo{
         .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
-        .maxSets = swapChainImageCount,
+        .maxSets = 1,
         .poolSizeCount = static_cast<uint32_t>(poolSizes.size()),
         .pPoolSizes = poolSizes.data()};
-    compositionDescriptorPool = vk::raii::DescriptorPool(device, poolInfo);
+    giDescriptorPool = vk::raii::DescriptorPool(device, poolInfo);
 
-    std::vector<vk::DescriptorSetLayout> layouts(swapChainImageCount, *compositionDescriptorSetLayout);
+    vk::DescriptorSetLayout rawLayout = *giDescriptorSetLayout;
     vk::DescriptorSetAllocateInfo allocInfo{
-        .descriptorPool = *compositionDescriptorPool,
-        .descriptorSetCount = swapChainImageCount,
-        .pSetLayouts = layouts.data()};
-    compositionDescriptorSets = vk::raii::DescriptorSets(device, allocInfo);
+        .descriptorPool = *giDescriptorPool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &rawLayout};
+    giDescriptorSet = std::move(device.allocateDescriptorSets(allocInfo).front());
+
+    vk::DescriptorImageInfo depthInfo{.imageView = *renderTargets.depth.view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo normalInfo{.imageView = *renderTargets.normal.view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo roughnessInfo{.imageView = *renderTargets.roughness.view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo outRawGiInfo{.imageView = *renderTargets.rawDiffuseGI.view, .imageLayout = vk::ImageLayout::eGeneral};
+    vk::DescriptorImageInfo outViewZInfo{.imageView = *renderTargets.viewZ.view, .imageLayout = vk::ImageLayout::eGeneral};
+    vk::DescriptorImageInfo outNormalRoughnessInfo{.imageView = *renderTargets.normalRoughness.view, .imageLayout = vk::ImageLayout::eGeneral};
+
+    std::array<vk::WriteDescriptorSet, 6> writes = {
+        vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &depthInfo},
+        vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &normalInfo},
+        vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &roughnessInfo},
+        vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 3, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outRawGiInfo},
+        vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 4, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outViewZInfo},
+        vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outNormalRoughnessInfo}
+    };
+    device.updateDescriptorSets(writes, nullptr);
+}
+
+void VulkanApp::initReconstructionBackend()
+{
+    if (!reconstructionBackend) {
+        reconstructionBackend = std::make_unique<ModularDenoiserBackend>(
+            device, physicalDevice, commandPool, graphicsQueue);
+    }
+
+    reconstructionBackend->resize(
+        renderTargets.renderExtent,
+        renderTargets.displayExtent,
+        renderTargets,
+        static_cast<uint32_t>(swapChainImageViews.size()));
 }
 
 void VulkanApp::createDescriptorPool()
@@ -1314,9 +1238,6 @@ void VulkanApp::cleanupSwapChain()
 {
     swapChainImageViews.clear();
     swapChain = nullptr;
-    
-    delete ffxMgr;
-    ffxMgr = nullptr;
 }
 
 void VulkanApp::recreateSwapChain()
@@ -1335,12 +1256,10 @@ void VulkanApp::recreateSwapChain()
     cleanupSwapChain();
     createSwapChain();
     createImageViews();
-    createColorResources();
-    createDepthResources();
-    createRenderResources();
+    createRenderTargets();
     createReflectionResources();
-    createCompositionResources();
-    initFfx();
+    createGIResources();
+    initReconstructionBackend();
 }
 
 void VulkanApp::cleanup()
@@ -1351,8 +1270,7 @@ void VulkanApp::cleanup()
 
     cleanupImGui();
 
-    delete ffxMgr;
-    ffxMgr = nullptr;
+    reconstructionBackend.reset();
 
     physicsEntities.clear();
     models.clear();
@@ -1392,32 +1310,19 @@ void VulkanApp::cleanup()
 
     backgroundTexture.cleanup();
 
-    colorImageView = nullptr;
-    colorImage = nullptr;
-    colorImageMemory = nullptr;
-
-    compositionDescriptorSets.clear();
-    compositionPipeline = nullptr;
-    compositionPipelineLayout = nullptr;
-    compositionDescriptorSetLayout = nullptr;
-    compositionDescriptorPool = nullptr;
-
     reflectionDescriptorSet = nullptr;
     reflectionPipeline = nullptr;
     reflectionPipelineLayout = nullptr;
     reflectionDescriptorSetLayout = nullptr;
     reflectionDescriptorPool = nullptr;
-    reflectionImageView = nullptr;
-    reflectionImage = nullptr;
-    reflectionImageMemory = nullptr;
 
-    for (auto &view : renderImagesView) view = nullptr;
-    for (auto &img : renderImages) img = nullptr;
-    for (auto &mem : renderImagesMemory) mem = nullptr;
+    giDescriptorSet = nullptr;
+    giPipeline = nullptr;
+    giPipelineLayout = nullptr;
+    giDescriptorSetLayout = nullptr;
+    giDescriptorPool = nullptr;
 
-    depthImageView = nullptr;
-    depthImage = nullptr;
-    depthImageMemory = nullptr;
+    renderTargets.reset();
 
     skinMgr.reset();
     textureManager.cleanup();
@@ -1524,6 +1429,12 @@ void VulkanApp::generateMipmaps(
 
     commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader, {}, {}, {}, barrier);
 }
+
+// Le backend GLFW d'ImGui appelle glfwGetX11Display() pour détecter Wayland.
+// Quand GLFW est compilé en Wayland seul (-Dglfw:display-api=wayland), ce symbole
+// n'existe pas : on fournit un stub "weak" qui renvoie NULL. Si GLFW est compilé
+// avec X11, la vraie définition (strong) prend le dessus automatiquement.
+extern "C" __attribute__((weak)) void* glfwGetX11Display(void) { return nullptr; }
 
 void VulkanApp::initImGui()
 {
@@ -1676,9 +1587,8 @@ void VulkanApp::renderUI()
                 }
 
                 ImGui::Separator();
-                ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "--- Dénoyeur AMD FidelityFX ---");
-                if (ffxMgr) {
-                    ImGui::SliderInt("Échantillons Max (maxSamples)", &ffxMgr->maxSamples, 1, 64);
+                if (reconstructionBackend) {
+                    reconstructionBackend->renderDebugUI();
                 }
 
                 ImGui::Separator();
@@ -1688,7 +1598,8 @@ void VulkanApp::renderUI()
 
                 ImGui::Separator();
                 ImGui::TextColored(ImVec4(0.8f, 0.8f, 0.8f, 1.0f), "--- Paramètres de Résolution & Rendu ---");
-                ImGui::Text("Résolution Rendu : %u x %u px", swapChainExtent.width, swapChainExtent.height);
+                ImGui::Text("Résolution Rendu : %u x %u px", renderTargets.renderExtent.width, renderTargets.renderExtent.height);
+                ImGui::Text("Résolution Affichage : %u x %u px", renderTargets.displayExtent.width, renderTargets.displayExtent.height);
 
                 ImGui::EndTabItem();
             }

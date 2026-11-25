@@ -10,3 +10,5 @@ subprojects/imgui/
 .cache/
 *.blend1
 jolt
+subprojects/nrd/
+imgui.ini

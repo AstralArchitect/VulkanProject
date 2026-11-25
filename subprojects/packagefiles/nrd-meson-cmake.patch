@@ -1,0 +1,21 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2935ad5..eb98745 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -257,6 +257,7 @@ target_sources(NRD
+ if("${NRD_SHADERS_PATH}" STREQUAL "")
+     set(NRD_SHADERS_PATH "${CMAKE_CURRENT_SOURCE_DIR}/_Shaders")
+ endif()
++file(MAKE_DIRECTORY "${NRD_SHADERS_PATH}")
+ 
+ target_link_libraries(NRD
+     PRIVATE
+@@ -416,8 +417,6 @@ add_custom_target(NRDShaders
+         ShaderMake
+     WORKING_DIRECTORY
+         "${CMAKE_CURRENT_SOURCE_DIR}"
+-    SOURCES
+-        ${SHADERS}
+     VERBATIM
+ )
+ 

@@ -151,6 +151,22 @@ float traceSimpleShadow(float3 P, float3 N, float3 L, float maxDist) {
     return (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 1.0 : 0.0;
 }
 
+float3 reconstructWorldPos(int2 pixel, float depth, uint2 screenSize) {
+    float2 uv = (float2(pixel) + 0.5) / float2(screenSize);
+    float2 ndc = uv * 2.0 - 1.0;
+    float4 worldPos = mul(camera.invViewProj, float4(ndc, depth, 1.0));
+    return worldPos.xyz / worldPos.w;
+}
+
+float3 sampleCosineHemisphere(float2 u) {
+    float phi = 2.0 * PI * u.x;
+    float r = sqrt(u.y);
+    float x = r * cos(phi);
+    float y = r * sin(phi);
+    float z = sqrt(max(0.0, 1.0 - u.y));
+    return float3(x, y, z);
+}
+
 float3 shadeReflectionHit(float3 P, float3 N, float3 albedo, float metallic, float3 emissive) {
     int bestIdx = -1;
     float bestScore = 0.0;

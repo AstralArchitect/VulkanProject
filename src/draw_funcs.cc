@@ -81,85 +81,102 @@ void VulkanApp::recordCommandBuffer(uint32_t imageIndex) {
       vk::PipelineStageFlagBits2::eComputeShader,         // dstStage
       vk::ImageAspectFlagBits::eColor);
 
-  // Transition depth image to depth attachment optimal layout
-  transition_image_layout(&depthImage, vk::ImageLayout::eUndefined,
-                          vk::ImageLayout::eDepthAttachmentOptimal,
-                          vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
-                          vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
-                          vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                              vk::PipelineStageFlagBits2::eLateFragmentTests,
-                          vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                              vk::PipelineStageFlagBits2::eLateFragmentTests,
-                          vk::ImageAspectFlagBits::eDepth);
+  // Transition des cibles G-Buffer / Direct / Depth pour la passe géométrie
+  renderTargets.depth.transition(
+      commandBuffer,
+      vk::ImageLayout::eDepthAttachmentOptimal,
+      vk::PipelineStageFlagBits2::eEarlyFragmentTests | vk::PipelineStageFlagBits2::eLateFragmentTests,
+      vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
+      true);
 
-  // Transition color image to color attachment optimal layout
-  transition_image_layout(
-      &colorImage, vk::ImageLayout::eUndefined,
-      vk::ImageLayout::eColorAttachmentOptimal, {},       // srcAccessMask
-      vk::AccessFlagBits2::eColorAttachmentWrite,         // dstAccessMask
-      vk::PipelineStageFlagBits2::eColorAttachmentOutput, // srcStage
-      vk::PipelineStageFlagBits2::eColorAttachmentOutput, // dstStage
-      vk::ImageAspectFlagBits::eColor);
+  renderTargets.directLighting.transition(
+      commandBuffer,
+      vk::ImageLayout::eColorAttachmentOptimal,
+      vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+      vk::AccessFlagBits2::eColorAttachmentWrite,
+      true);
 
-  for (unsigned long i = 0; i < unsigned(long(sizeof(renderImages) / sizeof(vk::raii::Image))); i++) {
-    transition_image_layout(
-        &(renderImages[i]), vk::ImageLayout::eUndefined,
-        vk::ImageLayout::eColorAttachmentOptimal, {},       // srcAccessMask
-        vk::AccessFlagBits2::eColorAttachmentWrite,         // dstAccessMask
-        vk::PipelineStageFlagBits2::eColorAttachmentOutput, // srcStage
-        vk::PipelineStageFlagBits2::eColorAttachmentOutput, // dstStage
-        vk::ImageAspectFlagBits::eColor);
-  }
+  renderTargets.albedoMetallic.transition(
+      commandBuffer,
+      vk::ImageLayout::eColorAttachmentOptimal,
+      vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+      vk::AccessFlagBits2::eColorAttachmentWrite,
+      true);
+  renderTargets.normal.transition(
+      commandBuffer,
+      vk::ImageLayout::eColorAttachmentOptimal,
+      vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+      vk::AccessFlagBits2::eColorAttachmentWrite,
+      true);
+  renderTargets.roughness.transition(
+      commandBuffer,
+      vk::ImageLayout::eColorAttachmentOptimal,
+      vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+      vk::AccessFlagBits2::eColorAttachmentWrite,
+      true);
+  renderTargets.motionVectors.transition(
+      commandBuffer,
+      vk::ImageLayout::eColorAttachmentOptimal,
+      vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+      vk::AccessFlagBits2::eColorAttachmentWrite,
+      true);
+  renderTargets.rayLength.transition(
+      commandBuffer,
+      vk::ImageLayout::eColorAttachmentOptimal,
+      vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+      vk::AccessFlagBits2::eColorAttachmentWrite,
+      true);
 
   vk::ClearValue clearColor = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 1.f);
   vk::ClearValue clearDepth = vk::ClearDepthStencilValue(1.0f, 0);
 
   vk::RenderingAttachmentInfo depthAttachmentInfo = {
-      .imageView = depthImageView,
+      .imageView = *renderTargets.depth.view,
       .imageLayout = vk::ImageLayout::eDepthAttachmentOptimal,
       .loadOp = vk::AttachmentLoadOp::eClear,
-      .storeOp = vk::AttachmentStoreOp::eDontCare,
+      .storeOp = vk::AttachmentStoreOp::eStore,
       .clearValue = clearDepth};
 
   std::array<vk::RenderingAttachmentInfo, 6> colorAttachments = {};
   colorAttachments[0] = vk::RenderingAttachmentInfo{
-      .imageView = *colorImageView,
+      .imageView = *renderTargets.directLighting.view,
       .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
       .loadOp = vk::AttachmentLoadOp::eClear,
       .storeOp = vk::AttachmentStoreOp::eStore,
       .clearValue = clearColor};
   colorAttachments[1] = vk::RenderingAttachmentInfo{
-      .imageView = *renderImagesView[0],
+      .imageView = *renderTargets.albedoMetallic.view,
       .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
       .loadOp = vk::AttachmentLoadOp::eClear,
       .storeOp = vk::AttachmentStoreOp::eStore,
       .clearValue = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 0.0f)};
   colorAttachments[2] = vk::RenderingAttachmentInfo{
-      .imageView = *renderImagesView[1],
+      .imageView = *renderTargets.normal.view,
       .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
       .loadOp = vk::AttachmentLoadOp::eClear,
       .storeOp = vk::AttachmentStoreOp::eStore,
       .clearValue = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 0.0f)};
   colorAttachments[3] = vk::RenderingAttachmentInfo{
-      .imageView = *renderImagesView[2],
+      .imageView = *renderTargets.roughness.view,
       .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
       .loadOp = vk::AttachmentLoadOp::eClear,
       .storeOp = vk::AttachmentStoreOp::eStore,
       .clearValue = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 0.0f)};
   colorAttachments[4] = vk::RenderingAttachmentInfo{
-      .imageView = *renderImagesView[3],
+      .imageView = *renderTargets.motionVectors.view,
       .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
       .loadOp = vk::AttachmentLoadOp::eClear,
       .storeOp = vk::AttachmentStoreOp::eStore,
       .clearValue = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 0.0f)};
   colorAttachments[5] = vk::RenderingAttachmentInfo{
-      .imageView = *renderImagesView[4],
+      .imageView = *renderTargets.rayLength.view,
       .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
       .loadOp = vk::AttachmentLoadOp::eClear,
       .storeOp = vk::AttachmentStoreOp::eStore,
       .clearValue = vk::ClearColorValue(0.0f, 0.0f, 0.0f, 0.0f)};
+
   vk::RenderingInfo renderingInfo = {
-      .renderArea = {.offset = {0, 0}, .extent = swapChainExtent},
+      .renderArea = {.offset = {0, 0}, .extent = renderTargets.renderExtent},
       .layerCount = 1,
       .colorAttachmentCount = static_cast<uint32_t>(colorAttachments.size()),
       .pColorAttachments = colorAttachments.data(),
@@ -171,9 +188,12 @@ void VulkanApp::recordCommandBuffer(uint32_t imageIndex) {
                              *graphicsPipeline);
 
   commandBuffer.setViewport(
-      0, vk::Viewport(0.0f, 0.0f, static_cast<float>(swapChainExtent.width),
-                      static_cast<float>(swapChainExtent.height), 0.0f, 1.0f));
-  commandBuffer.setScissor(0, vk::Rect2D(vk::Offset2D(0, 0), swapChainExtent));
+      0, vk::Viewport(0.0f, 0.0f,
+                      static_cast<float>(renderTargets.renderExtent.width),
+                      static_cast<float>(renderTargets.renderExtent.height),
+                      0.0f, 1.0f));
+  commandBuffer.setScissor(
+      0, vk::Rect2D(vk::Offset2D(0, 0), renderTargets.renderExtent));
 
   // Liaison des descripteurs pour la caméra/uniforms
   commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics,
@@ -194,47 +214,46 @@ void VulkanApp::recordCommandBuffer(uint32_t imageIndex) {
 
   commandBuffer.endRendering();
 
-  transition_image_layout(&colorImage, vk::ImageLayout::eColorAttachmentOptimal,
-                          vk::ImageLayout::eShaderReadOnlyOptimal,
-                          vk::AccessFlagBits2::eColorAttachmentWrite,
-                          vk::AccessFlagBits2::eShaderRead,
-                          vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                          vk::PipelineStageFlagBits2::eComputeShader,
-                          vk::ImageAspectFlagBits::eColor);
-  for (int i = 0; i < sizeof(renderImages) / sizeof(vk::raii::Image); i++) {
-    transition_image_layout(&renderImages[i],
-                            vk::ImageLayout::eColorAttachmentOptimal,
-                            vk::ImageLayout::eShaderReadOnlyOptimal,
-                            vk::AccessFlagBits2::eColorAttachmentWrite,
-                            vk::AccessFlagBits2::eShaderRead,
-                            vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-                            vk::PipelineStageFlagBits2::eComputeShader,
-                            vk::ImageAspectFlagBits::eColor);
-  }
-  transition_image_layout(&depthImage, vk::ImageLayout::eDepthAttachmentOptimal,
-                          vk::ImageLayout::eShaderReadOnlyOptimal,
-                          vk::AccessFlagBits2::eDepthStencilAttachmentWrite,
-                          vk::AccessFlagBits2::eShaderRead,
-                          vk::PipelineStageFlagBits2::eEarlyFragmentTests |
-                              vk::PipelineStageFlagBits2::eLateFragmentTests,
-                          vk::PipelineStageFlagBits2::eComputeShader,
-                          vk::ImageAspectFlagBits::eDepth);
+  // Transition des cibles G-Buffer / Direct / Depth vers lecture Compute
+  renderTargets.directLighting.transition(
+      commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderRead);
+  renderTargets.albedoMetallic.transition(
+      commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderRead);
+  renderTargets.normal.transition(
+      commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderRead);
+  renderTargets.roughness.transition(
+      commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderRead);
+  renderTargets.motionVectors.transition(
+      commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderRead);
+  renderTargets.rayLength.transition(
+      commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderRead);
+  renderTargets.depth.transition(
+      commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderRead);
 
   if (logicEngine->enableReflections) {
-    // 0. Passe Compute dédiée aux réflexions (demi-résolution 2x2 temporelle, zéro overdraw)
-    transition_image_layout(&reflectionImage, vk::ImageLayout::eUndefined,
-                            vk::ImageLayout::eGeneral, {},
-                            vk::AccessFlagBits2::eShaderWrite,
-                            vk::PipelineStageFlagBits2::eTopOfPipe,
-                            vk::PipelineStageFlagBits2::eComputeShader,
-                            vk::ImageAspectFlagBits::eColor);
-    transition_image_layout(&renderImages[4], vk::ImageLayout::eShaderReadOnlyOptimal,
-                            vk::ImageLayout::eGeneral,
-                            vk::AccessFlagBits2::eShaderRead,
-                            vk::AccessFlagBits2::eShaderWrite,
-                            vk::PipelineStageFlagBits2::eComputeShader,
-                            vk::PipelineStageFlagBits2::eComputeShader,
-                            vk::ImageAspectFlagBits::eColor);
+    // Passe Compute dédiée aux réflexions (demi-résolution 2x2 temporelle, zéro overdraw)
+    renderTargets.rawSpecular.transition(
+        commandBuffer, vk::ImageLayout::eGeneral,
+        vk::PipelineStageFlagBits2::eComputeShader,
+        vk::AccessFlagBits2::eShaderWrite, true);
+    renderTargets.rayLength.transition(
+        commandBuffer, vk::ImageLayout::eGeneral,
+        vk::PipelineStageFlagBits2::eComputeShader,
+        vk::AccessFlagBits2::eShaderWrite);
 
     commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *reflectionPipeline);
     std::array<vk::DescriptorSet, 3> reflectionSets = {
@@ -246,47 +265,68 @@ void VulkanApp::recordCommandBuffer(uint32_t imageIndex) {
                                      *reflectionPipelineLayout, 0,
                                      reflectionSets, nullptr);
 
-    uint32_t halfW = (swapChainExtent.width + 1) / 2;
-    uint32_t halfH = (swapChainExtent.height + 1) / 2;
+    uint32_t halfW = (renderTargets.renderExtent.width + 1) / 2;
+    uint32_t halfH = (renderTargets.renderExtent.height + 1) / 2;
     commandBuffer.dispatch((halfW + 7) / 8, (halfH + 7) / 8, 1);
 
-    transition_image_layout(&reflectionImage, vk::ImageLayout::eGeneral,
-                            vk::ImageLayout::eShaderReadOnlyOptimal,
-                            vk::AccessFlagBits2::eShaderWrite,
-                            vk::AccessFlagBits2::eShaderRead,
-                            vk::PipelineStageFlagBits2::eComputeShader,
-                            vk::PipelineStageFlagBits2::eComputeShader,
-                            vk::ImageAspectFlagBits::eColor);
-    transition_image_layout(&renderImages[4], vk::ImageLayout::eGeneral,
-                            vk::ImageLayout::eShaderReadOnlyOptimal,
-                            vk::AccessFlagBits2::eShaderWrite,
-                            vk::AccessFlagBits2::eShaderRead,
-                            vk::PipelineStageFlagBits2::eComputeShader,
-                            vk::PipelineStageFlagBits2::eComputeShader,
-                            vk::ImageAspectFlagBits::eColor);
-
-    ffxMgr->dispatchDenoiser(commandBuffer, frameIndex, swapChainExtent.width,
-                             swapChainExtent.height, *depthImage,
-                             *renderImages[1], *renderImages[2]);
+    renderTargets.rawSpecular.transition(
+        commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
+        vk::PipelineStageFlagBits2::eComputeShader,
+        vk::AccessFlagBits2::eShaderRead);
+    renderTargets.rayLength.transition(
+        commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
+        vk::PipelineStageFlagBits2::eComputeShader,
+        vk::AccessFlagBits2::eShaderRead);
   }
 
-  // 1. Exécution du compute shader de composition 3D
-  commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute,
-                             *compositionPipeline);
+  // Passe Compute dédiée à la GI diffuse (pleine résolution)
+  renderTargets.rawDiffuseGI.transition(
+      commandBuffer, vk::ImageLayout::eGeneral,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderWrite, true);
+  renderTargets.viewZ.transition(
+      commandBuffer, vk::ImageLayout::eGeneral,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderWrite, true);
+  renderTargets.normalRoughness.transition(
+      commandBuffer, vk::ImageLayout::eGeneral,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderWrite, true);
 
-  updateCompositionDescriptorSet(imageIndex, frameIndex);
+  commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *giPipeline);
+  std::array<vk::DescriptorSet, 3> giSets = {
+      *cameraDescriptorSets[frameIndex],
+      *textureManager.getDescriptorSet(),
+      *giDescriptorSet
+  };
+  commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute,
+                                   *giPipelineLayout, 0,
+                                   giSets, nullptr);
 
-  uint32_t compositionFlags = (uiMode ? 1u : 0u) | (logicEngine->enableReflections ? 2u : 0u);
-  commandBuffer.pushConstants<uint32_t>(*compositionPipelineLayout,
-                                        vk::ShaderStageFlagBits::eCompute, 0,
-                                        compositionFlags);
+  commandBuffer.dispatch(
+      (renderTargets.renderExtent.width + 7) / 8,
+      (renderTargets.renderExtent.height + 7) / 8,
+      1);
 
-  commandBuffer.bindDescriptorSets(
-      vk::PipelineBindPoint::eCompute, *compositionPipelineLayout, 0,
-      *compositionDescriptorSets[imageIndex], nullptr);
-  uint32_t groupCountX = (swapChainExtent.width + 15) / 16;
-  uint32_t groupCountY = (swapChainExtent.height + 15) / 16;
-  commandBuffer.dispatch(groupCountX, groupCountY, 1);
+  renderTargets.rawDiffuseGI.transition(
+      commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderRead);
+  renderTargets.viewZ.transition(
+      commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderRead);
+  renderTargets.normalRoughness.transition(
+      commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
+      vk::PipelineStageFlagBits2::eComputeShader,
+      vk::AccessFlagBits2::eShaderRead);
+
+  // Exécution du backend de reconstruction / dénoyage + composition finale vers la swapchain
+  currentFrameContext.swapchainImageIndex = imageIndex;
+  currentFrameContext.swapchainImageView = *swapChainImageViews[imageIndex];
+  if (reconstructionBackend) {
+    reconstructionBackend->execute(commandBuffer, currentFrameContext, renderTargets);
+  }
 
   // 2. Transition de la Swapchain : eGeneral -> eColorAttachmentOptimal (pour
   // ImGui)
@@ -326,69 +366,6 @@ void VulkanApp::recordCommandBuffer(uint32_t imageIndex) {
   commandBuffer.end();
 }
 
-void VulkanApp::updateCompositionDescriptorSet(uint32_t imageIndex,
-                                               uint32_t frameIndex) {
-  vk::DescriptorImageInfo directColorInfo{
-      .imageView = *colorImageView,
-      .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
-  vk::DescriptorImageInfo reflectionInfo{
-      .imageView =
-          *ffxMgr->images.ffxHistoryRadianceViews[((frameIndex % 2) + 1) % 2],
-      .imageLayout = vk::ImageLayout::eGeneral};
-  vk::DescriptorImageInfo normalInfo{
-      .imageView = *renderImagesView[1],
-      .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
-  vk::DescriptorImageInfo depthInfo{
-      .imageView = *depthImageView,
-      .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
-  vk::DescriptorImageInfo outputImageInfo{
-      .imageView = *swapChainImageViews[imageIndex],
-      .imageLayout = vk::ImageLayout::eGeneral};
-  vk::DescriptorImageInfo roughnessInfo{
-      .imageView = *renderImagesView[2],
-      .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
-
-  std::array<vk::WriteDescriptorSet, 6> descriptorWrites = {
-      vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[imageIndex],
-                             .dstBinding = 0,
-                             .descriptorCount = 1,
-                             .descriptorType =
-                                 vk::DescriptorType::eSampledImage,
-                             .pImageInfo = &directColorInfo},
-      vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[imageIndex],
-                             .dstBinding = 1,
-                             .descriptorCount = 1,
-                             .descriptorType =
-                                 vk::DescriptorType::eSampledImage,
-                             .pImageInfo = &reflectionInfo},
-      vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[imageIndex],
-                             .dstBinding = 2,
-                             .descriptorCount = 1,
-                             .descriptorType =
-                                 vk::DescriptorType::eSampledImage,
-                             .pImageInfo = &normalInfo},
-      vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[imageIndex],
-                             .dstBinding = 3,
-                             .descriptorCount = 1,
-                             .descriptorType =
-                                 vk::DescriptorType::eSampledImage,
-                             .pImageInfo = &depthInfo},
-      vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[imageIndex],
-                             .dstBinding = 4,
-                             .descriptorCount = 1,
-                             .descriptorType =
-                                 vk::DescriptorType::eStorageImage,
-                             .pImageInfo = &outputImageInfo},
-      vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[imageIndex],
-                             .dstBinding = 5,
-                             .descriptorCount = 1,
-                             .descriptorType =
-                                 vk::DescriptorType::eSampledImage,
-                             .pImageInfo = &roughnessInfo}};
-
-  device.updateDescriptorSets(descriptorWrites, nullptr);
-}
-
 void VulkanApp::updateUniformBuffer(uint32_t currentImage) {
   static glm::mat4 previousViewProj = glm::mat4(1.f);
 
@@ -399,8 +376,8 @@ void VulkanApp::updateUniformBuffer(uint32_t currentImage) {
   glm::mat4 view = camera->GetViewMatrix();
   glm::mat4 proj =
       glm::perspective(glm::radians(camera->Zoom),
-                       static_cast<float>(swapChainExtent.width) /
-                           static_cast<float>(swapChainExtent.height),
+                       static_cast<float>(renderTargets.renderExtent.width) /
+                           static_cast<float>(renderTargets.renderExtent.height),
                        0.1f, 1500.0f);
 
   proj[1][1] *= -1; // Flip Y for Vulkan
@@ -431,7 +408,19 @@ void VulkanApp::updateUniformBuffer(uint32_t currentImage) {
   ubo.frameCounter = frameCounter++;
   ubo.invViewProj = glm::inverse(proj * view);
 
-  ffxMgr->updateConstantsBuffer(ubo.view, ubo.proj, previousViewProj);
+  currentFrameContext.frameIndex = currentImage;
+  currentFrameContext.cameraUniformBuffer = *cameraUniformBuffers[currentImage];
+  currentFrameContext.enableReflections = logicEngine->enableReflections;
+  currentFrameContext.enableRtao = logicEngine->enableRtao;
+  currentFrameContext.isMenuOpen = uiMode;
+  currentFrameContext.frameCounter = ubo.frameCounter;
+  currentFrameContext.view = ubo.view;
+  currentFrameContext.proj = ubo.proj;
+  currentFrameContext.prevViewProj = previousViewProj;
+
+  if (reconstructionBackend) {
+    reconstructionBackend->updateFrameConstants(currentFrameContext);
+  }
 
   previousViewProj = ubo.proj * ubo.view;
 

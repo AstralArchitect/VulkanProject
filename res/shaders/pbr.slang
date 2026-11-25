@@ -53,7 +53,6 @@ static const float EPSILON = 0.001f;
 static const int SHADOW_CONE_SAMPLES = 1;
 static const int MAX_ACTIVE_LIGHTS = 10;
 static const float SUN_CONE_ANGLE = 0.00465f; // ~0.27° (demi-angle réel du soleil sur Terre)
-static const float rtaoMaxDist = 50.0;
 
 static const float ENVIRONMENT_INTENSITY = 1;
 
@@ -110,90 +109,6 @@ float calculateCloudShadow(float3 P, float3 sunDir, float time) {
 
     return exp(-(d0 + d1) * 3.5);
 }
-
-
-float3 sampleCosineHemisphere(float2 u) {
-    float phi = 2.0 * PI * u.x;
-    float r = sqrt(u.y);
-    float x = r * cos(phi);
-    float y = r * sin(phi);
-    float z = sqrt(max(0.0, 1.0 - u.y));
-    return float3(x, y, z);
-}
-
-float3 calculate_gi(float3 P, float3 N, inout uint seed) {
-    if (camera.enableRtao == 0) {
-        return 1.0;
-    }
-    float3 T, B;
-    getTangentSpace(N, T, B);
-
-    float3 accumulatedIndirectDiffuse = float3(0.0);
-    const int rtaoSamples = 1;
-
-    float2 u = float2(next_rand(seed), next_rand(seed));
-        
-    float3 localDir = sampleCosineHemisphere(u);
-    float3 dir = normalize(orient_to_world(localDir, N, T, B));
-
-    RayDesc ray;
-    ray.Origin = P + N * 0.05;
-    ray.Direction = dir;
-    ray.TMin = 0.05;
-    ray.TMax = rtaoMaxDist;
-
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
-    let rayFlags = RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
-
-    rq.TraceRayInline(accelerationStructure, rayFlags, 0xFF, ray);
-
-    while (rq.Proceed()) {}
-
-    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-        uint instanceID = rq.CommittedRayInstanceCustomIndex() + rq.CommittedGeometryIndex();
-        uint primIndex = rq.CommittedPrimitiveIndex();
-        float2 bary = rq.CommittedTriangleBarycentrics();
-
-        float hitT = rq.CommittedRayT();
-        float3 hitPos = ray.Origin + hitT * ray.Direction;
-
-        InstanceData inst = instanceDataBuffer[instanceID];
-
-        float3 hitAlbedo;
-        if ((inst.activeAttributes & 1u) != 0u) {
-            float2 uv = intersection_uv(instanceID, primIndex, bary);
-            // Passe le mip à 3.0 ou 4.0 si tes textures ont des mipmaps (meilleur cache + moins de bruit)
-            hitAlbedo = globalTextures[inst.materialID].SampleLevel(uv, 0).rgb;
-        } else {
-            hitAlbedo = inst.baseColor.rgb;
-        }
-
-        float3 hitColor;
-        if ((inst.activeAttributes & 4u) != 0u) {
-            float3 hitN = intersection_normal(instanceID, primIndex, bary);
-            if (dot(hitN, ray.Direction) > 0.0) {
-                hitN = -hitN;
-            }
-            hitColor = shadeReflectionHit(hitPos, hitN, hitAlbedo, inst.metallic, inst.emissiveColor.rgb);
-        } else {
-            hitColor = hitAlbedo + inst.emissiveColor.rgb;
-        }
-
-        // Anti-firefly (plus strict que sur les reflets car la GI diffuse à 1 spp est très sensible)
-        float max_radiance = 10.0;
-        float lum = dot(hitColor, float3(0.2126, 0.7152, 0.0722));
-        if (lum > max_radiance) {
-            hitColor *= max_radiance / max(lum, 0.001);
-        }
-
-        accumulatedIndirectDiffuse += hitColor;
-    } else {
-        accumulatedIndirectDiffuse += prefilteredSkyMap.SampleLevel(dir, 5.0).rgb;
-    }
-
-    return accumulatedIndirectDiffuse;
-}
-
 
 float3 shadow_intensity(float3 P, float3 N, float3 lightDir, float maxDist)
 {
@@ -265,7 +180,7 @@ float3 sampleCone(float3 L, float coneAngle, inout uint seed) {
     return normalize(orient_to_world(offset, L, T, B));
 }
 
-float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float roughnessFactor, float transmission, float3 emission, inout uint seed, out float3 gi, int numShadowSamples = SHADOW_CONE_SAMPLES) {
+float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float roughnessFactor, float transmission, float3 emission, inout uint seed, int numShadowSamples = SHADOW_CONE_SAMPLES) {
     float3 V = normalize(camera.camPos.xyz - P);
 
     int topIdx[MAX_ACTIVE_LIGHTS];
@@ -371,16 +286,7 @@ float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float 
         }
     }
 
-    gi = calculate_gi(P, N, seed);
-    
-    // Calcul PBR Diffus
-    float3 F0_amb = lerp(float3(0.04), albedoFactor, metallicFactor);
-    float3 F_amb = fresnelSchlickRoughness(max(dot(N, V), 0.0), F0_amb, roughnessFactor);
-    float3 kS_amb = F_amb;
-    float3 kD_amb = (float3(1.0) - kS_amb) * (1.0 - metallicFactor);
-    float3 ambientDiffuse = kD_amb * albedoFactor * gi;
-
-    return Lo + ambientDiffuse + emission;
+    return Lo + emission;
 }
 
 float2 dirToEquirectangularUV(float3 L) {
@@ -432,12 +338,11 @@ FragmentOutput fragMain(VSOutput vertIn) : SV_TARGET {
 
         float3 N = normalize(vertIn.fragNormal);
 
-        float3 gi = float3(1.0);
-        color = float4(pbr(P, N, albedoFactor, metallicFactor, roughnessFactor, push.transmissionFactor, push.emissiveColor.rgb, seed, gi, SHADOW_CONE_SAMPLES), 1.f);
+        color = float4(pbr(P, N, albedoFactor, metallicFactor, roughnessFactor, push.transmissionFactor, push.emissiveColor.rgb, seed, SHADOW_CONE_SAMPLES), 1.f);
 
         output.directColor = color;
         output.albedoMetallic = float4(albedoFactor, metallicFactor);
-        output.normal = float4(N * 0.5 + 0.5, gi.x);
+        output.normal = float4(N * 0.5 + 0.5, 1.0);
         output.roughness = float4(roughnessFactor, 0.0, 0.0, 0.0);
         output.rayLength = float4(10000.0, 0.0, 0.0, 0.0);
         

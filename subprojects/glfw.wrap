@@ -1,13 +1,14 @@
 [wrap-file]
-directory = glfw-3.3.10
-source_url = https://github.com/glfw/glfw/archive/refs/tags/3.3.10.tar.gz
-source_filename = glfw-3.3.10.tar.gz
-source_hash = 4ff18a3377da465386374d8127e7b7349b685288cb8e17122f7e1179f73769d5
-patch_filename = glfw_3.3.10-1_patch.zip
-patch_url = https://wrapdb.mesonbuild.com/v2/glfw_3.3.10-1/get_patch
-patch_hash = 3567f96c2576a5fc8c9cafd9059f919d7da404f6c22450c6c2ce3f9938909b8b
-source_fallback_url = https://github.com/mesonbuild/wrapdb/releases/download/glfw_3.3.10-1/glfw-3.3.10.tar.gz
-wrapdb_version = 3.3.10-1
+directory = glfw-3.4
+source_url = https://github.com/glfw/glfw/archive/refs/tags/3.4.tar.gz
+source_filename = glfw-3.4.tar.gz
+source_hash = c038d34200234d071fae9345bc455e4a8f2f544ab60150765d7704e08f3dac01
+source_fallback_url = https://wrapdb.mesonbuild.com/v2/glfw_3.4-2/get_source/glfw-3.4.tar.gz
+patch_filename = glfw_3.4-2_patch.zip
+patch_url = https://wrapdb.mesonbuild.com/v2/glfw_3.4-2/get_patch
+patch_fallback_url = https://github.com/mesonbuild/wrapdb/releases/download/glfw_3.4-2/glfw_3.4-2_patch.zip
+patch_hash = c722d2983acaea2b2ed68570cc7958a10485d8362547cff67713ed4859aa2bc8
+wrapdb_version = 3.4-2
 
 [provide]
-glfw3 = glfw_dep
+dependency_names = glfw3
