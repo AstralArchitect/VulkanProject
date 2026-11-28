@@ -7,8 +7,33 @@
 
 extern const int MAX_FRAMES_IN_FLIGHT;
 
-FFXMgr::FFXMgr(vk::raii::Device &device, vk::raii::PhysicalDevice &physicalDevice, vk::raii::CommandPool &commandPool, uint32_t width, uint32_t height) 
-    : device(&device), physicalDevice(&physicalDevice), commandPool(&commandPool), m_width(width), m_height(height) 
+namespace {
+bool hasStencilComponent(vk::Format format) {
+    return format == vk::Format::eD32SfloatS8Uint || format == vk::Format::eD24UnormS8Uint;
+}
+
+vk::ImageAspectFlags depthTransitionAspect(vk::Format format) {
+    vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eDepth;
+    if (hasStencilComponent(format)) {
+        aspect |= vk::ImageAspectFlagBits::eStencil;
+    }
+    return aspect;
+}
+} // namespace
+
+FFXMgr::FFXMgr(
+    vk::raii::Device &device,
+    vk::raii::PhysicalDevice &physicalDevice,
+    vk::raii::CommandPool &commandPool,
+    uint32_t width,
+    uint32_t height,
+    vk::Format depthFormat)
+    : m_width(width),
+      m_height(height),
+      m_depthFormat(depthFormat),
+      device(&device),
+      physicalDevice(&physicalDevice),
+      commandPool(&commandPool)
 {
     vk::ImageUsageFlags ffxUsage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferDst;
     vk::MemoryPropertyFlags ffxMemProps = vk::MemoryPropertyFlagBits::eDeviceLocal;
@@ -40,7 +65,7 @@ FFXMgr::FFXMgr(vk::raii::Device &device, vk::raii::PhysicalDevice &physicalDevic
     // 3. History Buffers (Ping-Pong arrays)
     for (int i = 0; i < 2; i++) {
         createFullResImage(vk::Format::eR16G16B16A16Sfloat, images.ffxHistoryRadianceImages[i],  images.ffxHistoryRadianceMemory[i],  images.ffxHistoryRadianceViews[i]);
-        createFullResImage(vk::Format::eD32Sfloat,          images.ffxHistoryDepthImages[i],     images.ffxHistoryDepthMemory[i],     images.ffxHistoryDepthViews[i], vk::ImageAspectFlagBits::eDepth, {}, vk::ImageUsageFlagBits::eStorage);
+        createFullResImage(m_depthFormat,                    images.ffxHistoryDepthImages[i],     images.ffxHistoryDepthMemory[i],     images.ffxHistoryDepthViews[i], vk::ImageAspectFlagBits::eDepth, {}, vk::ImageUsageFlagBits::eStorage);
         createFullResImage(vk::Format::eR16G16B16A16Sfloat, images.ffxHistoryNormalImages[i],    images.ffxHistoryNormalMemory[i],    images.ffxHistoryNormalViews[i]);
         createFullResImage(vk::Format::eR16G16B16A16Sfloat, images.ffxHistoryRoughnessImages[i], images.ffxHistoryRoughnessMemory[i], images.ffxHistoryRoughnessViews[i]);
         createFullResImage(vk::Format::eR16Sfloat,          images.ffxSampleCountImages[i],      images.ffxSampleCountMemory[i],      images.ffxSampleCountViews[i]);
@@ -51,12 +76,17 @@ FFXMgr::FFXMgr(vk::raii::Device &device, vk::raii::PhysicalDevice &physicalDevic
     createPrefilShaderResources();
     createResolvShaderResources();
 
-    vk::DeviceSize bufferSize = sizeof(FFXConstants);
+    const vk::DeviceSize minUboAlign = physicalDevice.getProperties().limits.minUniformBufferOffsetAlignment;
+    constantsSlotSize = (minUboAlign > 1)
+        ? ((sizeof(FFXConstants) + minUboAlign - 1) & ~(minUboAlign - 1))
+        : sizeof(FFXConstants);
+    vk::DeviceSize bufferSize = constantsSlotSize * static_cast<vk::DeviceSize>(MAX_FRAMES_IN_FLIGHT);
 
     std::tie(constantsBuffer, constantsBufferMemory) = VulkanUtils::createBuffer(
-    device, physicalDevice, bufferSize,
-    vk::BufferUsageFlagBits::eShaderDeviceAddress | vk::BufferUsageFlagBits::eUniformBuffer,
-    vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        device, physicalDevice, bufferSize,
+        vk::BufferUsageFlagBits::eUniformBuffer,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+    constantsBufferMapped = constantsBufferMemory.mapMemory(0, bufferSize);
 
     vk::SamplerCreateInfo samplerInfo{
         .magFilter     = vk::Filter::eLinear,
@@ -74,15 +104,22 @@ FFXMgr::FFXMgr(vk::raii::Device &device, vk::raii::PhysicalDevice &physicalDevic
     linearSampler = vk::raii::Sampler(device, samplerInfo);
 }
 
+FFXMgr::~FFXMgr() {
+    if (constantsBufferMapped && *constantsBufferMemory) {
+        constantsBufferMemory.unmapMemory();
+        constantsBufferMapped = nullptr;
+    }
+}
+
 void FFXMgr::createDescriptorPool() {
     descriptorPool = nullptr;
 
     std::array<vk::DescriptorPoolSize, 4> poolSizes = {
-        //                                                          R    P   RT  (reproject, prefilter, resolve temporal)
-        vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage,   (12 + 6 + 6) * 2},
-        vk::DescriptorPoolSize{vk::DescriptorType::eStorageImage,   (4  + 2 + 2) * 2},
-        vk::DescriptorPoolSize{vk::DescriptorType::eSampler,        (1  + 1 + 1) * 2},
-        vk::DescriptorPoolSize{vk::DescriptorType::eUniformBuffer,  (1  + 1 + 1) * 2}
+        //                                                                 R    P   RT  (reproject, prefilter, resolve temporal)
+        vk::DescriptorPoolSize{vk::DescriptorType::eSampledImage,         (12 + 6 + 6) * 2},
+        vk::DescriptorPoolSize{vk::DescriptorType::eStorageImage,         (4  + 2 + 2) * 2},
+        vk::DescriptorPoolSize{vk::DescriptorType::eSampler,              (1  + 1 + 1) * 2},
+        vk::DescriptorPoolSize{vk::DescriptorType::eUniformBufferDynamic, (1  + 1 + 1) * 2}
     };
     vk::DescriptorPoolCreateInfo poolInfo{
         .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
@@ -118,7 +155,7 @@ void FFXMgr::createReprojShaderResources()
             .descriptorCount = 1,
             .stageFlags = vk::ShaderStageFlagBits::eCompute};
     }
-    // Bindings 16 and 17 are VK_DESCRIPTOR_TYPE_SAMPLER and VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+    // Bindings 16 and 17 are VK_DESCRIPTOR_TYPE_SAMPLER and VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
     bindings[16] = vk::DescriptorSetLayoutBinding{
             .binding = 16,
             .descriptorType = vk::DescriptorType::eSampler,
@@ -126,7 +163,7 @@ void FFXMgr::createReprojShaderResources()
             .stageFlags = vk::ShaderStageFlagBits::eCompute};
     bindings[17] = vk::DescriptorSetLayoutBinding{
             .binding = 17,
-            .descriptorType = vk::DescriptorType::eUniformBuffer,
+            .descriptorType = vk::DescriptorType::eUniformBufferDynamic,
             .descriptorCount = 1,
             .stageFlags = vk::ShaderStageFlagBits::eCompute};
  
@@ -258,9 +295,9 @@ void FFXMgr::updateReprojDescriptorSets(
             .imageLayout = vk::ImageLayout::eUndefined};
 
         vk::DescriptorBufferInfo bufferInfo{
-            .buffer = constantsBuffer,
+            .buffer = *constantsBuffer,
             .offset = 0,
-            .range = VK_WHOLE_SIZE};
+            .range = sizeof(FFXConstants)};
 
         std::array<vk::WriteDescriptorSet, 18> descriptorWrites = {
             vk::WriteDescriptorSet{.dstSet = *descriptorSets[0][i], .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &inputRadianceInfo},
@@ -280,7 +317,7 @@ void FFXMgr::updateReprojDescriptorSets(
             vk::WriteDescriptorSet{.dstSet = *descriptorSets[0][i], .dstBinding = 14, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outVarianceInfo},
             vk::WriteDescriptorSet{.dstSet = *descriptorSets[0][i], .dstBinding = 15, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outNumSamplesInfo},
             vk::WriteDescriptorSet{.dstSet = *descriptorSets[0][i], .dstBinding = 16, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &samplerInfo},
-            vk::WriteDescriptorSet{.dstSet = *descriptorSets[0][i], .dstBinding = 17, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &bufferInfo}
+            vk::WriteDescriptorSet{.dstSet = *descriptorSets[0][i], .dstBinding = 17, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eUniformBufferDynamic, .pBufferInfo = &bufferInfo}
         };
 
         device->updateDescriptorSets(descriptorWrites, nullptr);
@@ -318,10 +355,10 @@ void FFXMgr::createPrefilShaderResources()
             .descriptorType = vk::DescriptorType::eSampler,
             .descriptorCount = 1,
             .stageFlags = vk::ShaderStageFlagBits::eCompute};
-    // Binding 9 is VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+    // Binding 9 is VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
     bindings[9] = vk::DescriptorSetLayoutBinding{
             .binding = 9,
-            .descriptorType = vk::DescriptorType::eUniformBuffer,
+            .descriptorType = vk::DescriptorType::eUniformBufferDynamic,
             .descriptorCount = 1,
             .stageFlags = vk::ShaderStageFlagBits::eCompute};
  
@@ -386,7 +423,7 @@ void FFXMgr::createResolvShaderResources()
             .stageFlags = vk::ShaderStageFlagBits::eCompute};
     bindings[9] = vk::DescriptorSetLayoutBinding{
             .binding = 9,
-            .descriptorType = vk::DescriptorType::eUniformBuffer,
+            .descriptorType = vk::DescriptorType::eUniformBufferDynamic,
             .descriptorCount = 1,
             .stageFlags = vk::ShaderStageFlagBits::eCompute};
  
@@ -436,7 +473,7 @@ void FFXMgr::updatePrefilDescriptorSets(
         vk::DescriptorImageInfo outVarianceInfo{.sampler = nullptr, .imageView = *images.ffxPrefilteredVarianceView, .imageLayout = vk::ImageLayout::eGeneral};
 
         vk::DescriptorImageInfo samplerInfo{.sampler = linearSampler, .imageView = nullptr, .imageLayout = vk::ImageLayout::eUndefined};
-        vk::DescriptorBufferInfo bufferInfo{.buffer = constantsBuffer, .offset = 0, .range = VK_WHOLE_SIZE};
+        vk::DescriptorBufferInfo bufferInfo{.buffer = *constantsBuffer, .offset = 0, .range = sizeof(FFXConstants)};
 
         std::array<vk::WriteDescriptorSet, 10> descriptorWrites = {
             vk::WriteDescriptorSet{.dstSet = *descriptorSets[1][i], .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &inRadianceInfo},
@@ -448,7 +485,7 @@ void FFXMgr::updatePrefilDescriptorSets(
             vk::WriteDescriptorSet{.dstSet = *descriptorSets[1][i], .dstBinding = 6, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outRadianceInfo},
             vk::WriteDescriptorSet{.dstSet = *descriptorSets[1][i], .dstBinding = 7, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outVarianceInfo},
             vk::WriteDescriptorSet{.dstSet = *descriptorSets[1][i], .dstBinding = 8, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &samplerInfo},
-            vk::WriteDescriptorSet{.dstSet = *descriptorSets[1][i], .dstBinding = 9, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &bufferInfo}
+            vk::WriteDescriptorSet{.dstSet = *descriptorSets[1][i], .dstBinding = 9, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eUniformBufferDynamic, .pBufferInfo = &bufferInfo}
         };
 
         device->updateDescriptorSets(descriptorWrites, nullptr);
@@ -472,7 +509,7 @@ void FFXMgr::updateResolvDescriptorSets(vk::ImageView inputRoughness)
         vk::DescriptorImageInfo outVarianceInfo{.sampler = nullptr, .imageView = *images.ffxFinalVarianceView, .imageLayout = vk::ImageLayout::eGeneral};
 
         vk::DescriptorImageInfo samplerInfo{.sampler = linearSampler, .imageView = nullptr, .imageLayout = vk::ImageLayout::eUndefined};
-        vk::DescriptorBufferInfo bufferInfo{.buffer = constantsBuffer, .offset = 0, .range = VK_WHOLE_SIZE};
+        vk::DescriptorBufferInfo bufferInfo{.buffer = *constantsBuffer, .offset = 0, .range = sizeof(FFXConstants)};
 
         std::array<vk::WriteDescriptorSet, 10> descriptorWrites = {
             vk::WriteDescriptorSet{.dstSet = *descriptorSets[2][i], .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &inRadianceInfo},
@@ -484,66 +521,122 @@ void FFXMgr::updateResolvDescriptorSets(vk::ImageView inputRoughness)
             vk::WriteDescriptorSet{.dstSet = *descriptorSets[2][i], .dstBinding = 6, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outRadianceInfo},
             vk::WriteDescriptorSet{.dstSet = *descriptorSets[2][i], .dstBinding = 7, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outVarianceInfo},
             vk::WriteDescriptorSet{.dstSet = *descriptorSets[2][i], .dstBinding = 8, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler, .pImageInfo = &samplerInfo},
-            vk::WriteDescriptorSet{.dstSet = *descriptorSets[2][i], .dstBinding = 9, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &bufferInfo}
+            vk::WriteDescriptorSet{.dstSet = *descriptorSets[2][i], .dstBinding = 9, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eUniformBufferDynamic, .pBufferInfo = &bufferInfo}
         };
 
         device->updateDescriptorSets(descriptorWrites, nullptr);
     }
 }
 
-void FFXMgr::dispatchDenoiser(vk::raii::CommandBuffer& cmd, uint32_t frameIndex, uint32_t width, uint32_t height, vk::Image srcDepth, vk::Image srcNormal, vk::Image srcRoughness)
+void FFXMgr::clearAllImages(vk::raii::CommandBuffer& cmd, bool initialTransition)
 {
-    uint32_t pingPongIdx = frameIndex % 2;
-    uint32_t nextPingPongIdx = (frameIndex + 1) % 2;
+    const vk::ImageLayout oldLayout = initialTransition ? vk::ImageLayout::eUndefined : vk::ImageLayout::eGeneral;
+    const vk::PipelineStageFlags srcStage = initialTransition ? vk::PipelineStageFlagBits::eTopOfPipe : vk::PipelineStageFlagBits::eComputeShader;
+    const vk::AccessFlags srcAccess = initialTransition ? vk::AccessFlags{} : (vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite);
+
+    auto transition = [&](vk::Image img, vk::ImageLayout from, vk::ImageLayout to, vk::AccessFlags sAcc, vk::AccessFlags dAcc, vk::PipelineStageFlags sStg, vk::PipelineStageFlags dStg, vk::ImageAspectFlags aspect) {
+        vk::ImageMemoryBarrier barrier{
+            .srcAccessMask = sAcc,
+            .dstAccessMask = dAcc,
+            .oldLayout = from,
+            .newLayout = to,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = img,
+            .subresourceRange = {
+                .aspectMask = aspect,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1
+            }
+        };
+        cmd.pipelineBarrier(sStg, dStg, {}, {}, {}, {barrier});
+    };
+
+    std::array<vk::Image, 14> colorImages = {
+        *images.ffxReprojectedRadianceImage,
+        *images.ffxReprojectedVarianceImage,
+        *images.ffxPrefilteredRadianceImage,
+        *images.ffxPrefilteredVarianceImage,
+        *images.ffxFinalVarianceImage,
+        *images.ffxAverageRadianceImage,
+        *images.ffxHistoryRadianceImages[0],
+        *images.ffxHistoryRadianceImages[1],
+        *images.ffxHistoryNormalImages[0],
+        *images.ffxHistoryNormalImages[1],
+        *images.ffxHistoryRoughnessImages[0],
+        *images.ffxHistoryRoughnessImages[1],
+        *images.ffxSampleCountImages[0],
+        *images.ffxSampleCountImages[1]
+    };
+
+    const vk::ImageAspectFlags depthAspect = depthTransitionAspect(m_depthFormat);
+    const vk::ClearColorValue clearZero(0.0f, 0.0f, 0.0f, 0.0f);
+    const vk::ClearDepthStencilValue clearDepth{.depth = 1.0f, .stencil = 0};
+    const vk::ImageSubresourceRange colorRange{
+        .aspectMask = vk::ImageAspectFlagBits::eColor,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = 1
+    };
+    const vk::ImageSubresourceRange depthRange{
+        .aspectMask = depthAspect,
+        .baseMipLevel = 0,
+        .levelCount = 1,
+        .baseArrayLayer = 0,
+        .layerCount = 1
+    };
+
+    for (vk::Image img : colorImages) {
+        transition(img, oldLayout, vk::ImageLayout::eTransferDstOptimal, srcAccess, vk::AccessFlagBits::eTransferWrite, srcStage, vk::PipelineStageFlagBits::eTransfer, vk::ImageAspectFlagBits::eColor);
+        cmd.clearColorImage(img, vk::ImageLayout::eTransferDstOptimal, clearZero, {colorRange});
+        transition(img, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eGeneral, vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader, vk::ImageAspectFlagBits::eColor);
+    }
+
+    for (int i = 0; i < 2; i++) {
+        vk::Image depthImg = *images.ffxHistoryDepthImages[i];
+        transition(depthImg, oldLayout, vk::ImageLayout::eTransferDstOptimal, srcAccess, vk::AccessFlagBits::eTransferWrite, srcStage, vk::PipelineStageFlagBits::eTransfer, depthAspect);
+        cmd.clearDepthStencilImage(depthImg, vk::ImageLayout::eTransferDstOptimal, clearDepth, {depthRange});
+        transition(depthImg, vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eGeneral, vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader, depthAspect);
+    }
+
+    m_pingPongIndex = 0;
+}
+
+void FFXMgr::initializeImages(vk::raii::CommandBuffer& cmd)
+{
+    clearAllImages(cmd, true);
+    m_needReset = false;
+}
+
+void FFXMgr::requestReset()
+{
+    m_needReset = true;
+}
+
+vk::ImageView FFXMgr::getOutputRadianceView() const
+{
+    return *images.ffxHistoryRadianceViews[m_pingPongIndex];
+}
+
+void FFXMgr::dispatchDenoiser(vk::raii::CommandBuffer& cmd, uint32_t frameSlot, uint32_t width, uint32_t height, vk::Image srcDepth, vk::Image srcNormal, vk::Image srcRoughness)
+{
+    if (m_needReset) {
+        clearAllImages(cmd, false);
+        m_needReset = false;
+    }
+
+    uint32_t pingPongIdx = m_pingPongIndex;
+    uint32_t nextPingPongIdx = (m_pingPongIndex + 1) % 2;
+    uint32_t dynamicOffset = static_cast<uint32_t>((frameSlot % MAX_FRAMES_IN_FLIGHT) * constantsSlotSize);
     uint32_t groupCountX = (width + 7) / 8;
     uint32_t groupCountY = (height + 7) / 8;
 
-    if (!m_initialLayoutTransitionDone) {
-        auto transitionToGeneral = [&](vk::raii::Image& img, vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor) {
-            if (!*img) return;
-            vk::ImageMemoryBarrier barrier{
-                .srcAccessMask = {},
-                .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
-                .oldLayout = vk::ImageLayout::eUndefined,
-                .newLayout = vk::ImageLayout::eGeneral,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = *img,
-                .subresourceRange = {
-                    .aspectMask = aspect,
-                    .baseMipLevel = 0,
-                    .levelCount = 1,
-                    .baseArrayLayer = 0,
-                    .layerCount = 1
-                }
-            };
-            cmd.pipelineBarrier(
-                vk::PipelineStageFlagBits::eTopOfPipe,
-                vk::PipelineStageFlagBits::eComputeShader,
-                {}, {}, {}, {barrier});
-        };
-
-        transitionToGeneral(images.ffxReprojectedRadianceImage);
-        transitionToGeneral(images.ffxReprojectedVarianceImage);
-
-        transitionToGeneral(images.ffxPrefilteredRadianceImage);
-        transitionToGeneral(images.ffxPrefilteredVarianceImage);
-        transitionToGeneral(images.ffxFinalVarianceImage);
-        transitionToGeneral(images.ffxAverageRadianceImage);
-
-        for (int i = 0; i < 2; i++) {
-            transitionToGeneral(images.ffxHistoryRadianceImages[i]);
-            transitionToGeneral(images.ffxHistoryDepthImages[i], vk::ImageAspectFlagBits::eDepth);
-            transitionToGeneral(images.ffxHistoryNormalImages[i]);
-            transitionToGeneral(images.ffxHistoryRoughnessImages[i]);
-            transitionToGeneral(images.ffxSampleCountImages[i]);
-        }
-        m_initialLayoutTransitionDone = true;
-    }
-
     // Pass 1: Reprojection
     cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *pipelines[0]);
-    cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipelineLayouts[0], 0, {*descriptorSets[0][pingPongIdx]}, nullptr);
+    cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipelineLayouts[0], 0, {*descriptorSets[0][pingPongIdx]}, {dynamicOffset});
     cmd.dispatch(groupCountX, groupCountY, 1);
 
     vk::MemoryBarrier memoryBarrier{
@@ -557,7 +650,7 @@ void FFXMgr::dispatchDenoiser(vk::raii::CommandBuffer& cmd, uint32_t frameIndex,
 
     // Pass 2: Prefilter
     cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *pipelines[1]);
-    cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipelineLayouts[1], 0, {*descriptorSets[1][pingPongIdx]}, nullptr);
+    cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipelineLayouts[1], 0, {*descriptorSets[1][pingPongIdx]}, {dynamicOffset});
     cmd.dispatch(groupCountX, groupCountY, 1);
 
     cmd.pipelineBarrier(
@@ -567,7 +660,7 @@ void FFXMgr::dispatchDenoiser(vk::raii::CommandBuffer& cmd, uint32_t frameIndex,
 
     // Pass 3: Resolve Temporal
     cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *pipelines[2]);
-    cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipelineLayouts[2], 0, {*descriptorSets[2][pingPongIdx]}, nullptr);
+    cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *pipelineLayouts[2], 0, {*descriptorSets[2][pingPongIdx]}, {dynamicOffset});
     cmd.dispatch(groupCountX, groupCountY, 1);
 
     cmd.pipelineBarrier(
@@ -581,16 +674,11 @@ void FFXMgr::dispatchDenoiser(vk::raii::CommandBuffer& cmd, uint32_t frameIndex,
     copyRegionColor.dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
     copyRegionColor.extent = vk::Extent3D{width, height, 1};
 
+    const vk::ImageAspectFlags depthAspect = depthTransitionAspect(m_depthFormat);
     vk::ImageCopy copyRegionDepth{};
-    copyRegionDepth.srcSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1};
-    copyRegionDepth.dstSubresource = {vk::ImageAspectFlagBits::eDepth, 0, 0, 1};
+    copyRegionDepth.srcSubresource = {depthAspect, 0, 0, 1};
+    copyRegionDepth.dstSubresource = {depthAspect, 0, 0, 1};
     copyRegionDepth.extent = vk::Extent3D{width, height, 1};
-
-    // Before copy: transition history images from GENERAL to TRANSFER_DST_OPTIMAL
-    // We assume src images are in SHADER_READ_ONLY_OPTIMAL or similar, so we transition them to TRANSFER_SRC_OPTIMAL
-    // Wait, the caller (main.cc) expects src images to remain in their original layout or we should transition them back.
-    // To simplify, we will just transition history images here, and expect the caller to pass them in TRANSFER_SRC_OPTIMAL or we can transition them.
-    // Actually, src images are used as descriptors in shader read only optimal. We can just copy them if we transition.
     
     auto transitionImage = [&](vk::Image image, vk::ImageLayout oldLayout, vk::ImageLayout newLayout, vk::AccessFlags srcAccess, vk::AccessFlags dstAccess, vk::PipelineStageFlags srcStage, vk::PipelineStageFlags dstStage, vk::ImageAspectFlags aspect) {
         vk::ImageMemoryBarrier barrier{
@@ -607,12 +695,12 @@ void FFXMgr::dispatchDenoiser(vk::raii::CommandBuffer& cmd, uint32_t frameIndex,
     };
 
     // Transition src to TRANSFER_SRC
-    transitionImage(srcDepth, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits::eShaderRead, vk::AccessFlagBits::eTransferRead, vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, vk::ImageAspectFlagBits::eDepth);
+    transitionImage(srcDepth, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits::eShaderRead, vk::AccessFlagBits::eTransferRead, vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, depthAspect);
     transitionImage(srcNormal, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits::eShaderRead, vk::AccessFlagBits::eTransferRead, vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, vk::ImageAspectFlagBits::eColor);
     transitionImage(srcRoughness, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits::eShaderRead, vk::AccessFlagBits::eTransferRead, vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, vk::ImageAspectFlagBits::eColor);
 
     // Transition history dst to TRANSFER_DST
-    transitionImage(*images.ffxHistoryDepthImages[nextPingPongIdx], vk::ImageLayout::eGeneral, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eTransferWrite, vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, vk::ImageAspectFlagBits::eDepth);
+    transitionImage(*images.ffxHistoryDepthImages[nextPingPongIdx], vk::ImageLayout::eGeneral, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eTransferWrite, vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, depthAspect);
     transitionImage(*images.ffxHistoryNormalImages[nextPingPongIdx], vk::ImageLayout::eGeneral, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eTransferWrite, vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, vk::ImageAspectFlagBits::eColor);
     transitionImage(*images.ffxHistoryRoughnessImages[nextPingPongIdx], vk::ImageLayout::eGeneral, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, vk::AccessFlagBits::eTransferWrite, vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer, vk::ImageAspectFlagBits::eColor);
 
@@ -621,17 +709,19 @@ void FFXMgr::dispatchDenoiser(vk::raii::CommandBuffer& cmd, uint32_t frameIndex,
     cmd.copyImage(srcRoughness, vk::ImageLayout::eTransferSrcOptimal, *images.ffxHistoryRoughnessImages[nextPingPongIdx], vk::ImageLayout::eTransferDstOptimal, {copyRegionColor});
 
     // Transition src back to SHADER_READ_ONLY
-    transitionImage(srcDepth, vk::ImageLayout::eTransferSrcOptimal, vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits::eTransferRead, vk::AccessFlagBits::eShaderRead, vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eComputeShader, vk::ImageAspectFlagBits::eDepth);
+    transitionImage(srcDepth, vk::ImageLayout::eTransferSrcOptimal, vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits::eTransferRead, vk::AccessFlagBits::eShaderRead, vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eComputeShader, depthAspect);
     transitionImage(srcNormal, vk::ImageLayout::eTransferSrcOptimal, vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits::eTransferRead, vk::AccessFlagBits::eShaderRead, vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eComputeShader, vk::ImageAspectFlagBits::eColor);
     transitionImage(srcRoughness, vk::ImageLayout::eTransferSrcOptimal, vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits::eTransferRead, vk::AccessFlagBits::eShaderRead, vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eFragmentShader | vk::PipelineStageFlagBits::eComputeShader, vk::ImageAspectFlagBits::eColor);
 
     // Transition history dst back to GENERAL
-    transitionImage(*images.ffxHistoryDepthImages[nextPingPongIdx], vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eGeneral, vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader, vk::ImageAspectFlagBits::eDepth);
+    transitionImage(*images.ffxHistoryDepthImages[nextPingPongIdx], vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eGeneral, vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader, depthAspect);
     transitionImage(*images.ffxHistoryNormalImages[nextPingPongIdx], vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eGeneral, vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader, vk::ImageAspectFlagBits::eColor);
     transitionImage(*images.ffxHistoryRoughnessImages[nextPingPongIdx], vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eGeneral, vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite, vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader, vk::ImageAspectFlagBits::eColor);
+
+    m_pingPongIndex = nextPingPongIdx;
 }
 
-void FFXMgr::updateConstantsBuffer(glm::mat4 view, glm::mat4 proj, glm::mat4 prevViewProj) {
+void FFXMgr::updateConstantsBuffer(uint32_t frameSlot, glm::mat4 view, glm::mat4 proj, glm::mat4 prevViewProj) {
     FFXConstants constants{};
 
     glm::mat4 viewProj = proj * view;
@@ -641,10 +731,9 @@ void FFXMgr::updateConstantsBuffer(glm::mat4 view, glm::mat4 proj, glm::mat4 pre
     constants.prevViewProjection = prevViewProj;
     constants.renderSize[0] = m_width;
     constants.renderSize[1] = m_height;
-    constants.temporalStabilityFactor = 0.9f;
+    constants.temporalStabilityFactor = temporalStabilityFactor;
     constants.maxSamples = maxSamples;
 
-    void* data = constantsBufferMemory.mapMemory(0, sizeof(FFXConstants));
-    std::memcpy(data, &constants, sizeof(FFXConstants));
-    constantsBufferMemory.unmapMemory();
+    uint8_t* dst = static_cast<uint8_t*>(constantsBufferMapped) + (frameSlot % MAX_FRAMES_IN_FLIGHT) * constantsSlotSize;
+    std::memcpy(dst, &constants, sizeof(FFXConstants));
 }

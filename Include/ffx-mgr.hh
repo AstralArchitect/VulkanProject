@@ -76,12 +76,25 @@ struct FFXConstants {
 
 class FFXMgr {
 public:
-    FFXMgr(vk::raii::Device &device, vk::raii::PhysicalDevice &physicalDevice, vk::raii::CommandPool &commandPool, uint32_t width, uint32_t height);
+    FFXMgr(
+        vk::raii::Device &device,
+        vk::raii::PhysicalDevice &physicalDevice,
+        vk::raii::CommandPool &commandPool,
+        uint32_t width,
+        uint32_t height,
+        vk::Format depthFormat = vk::Format::eD32Sfloat);
+    ~FFXMgr();
+
     FfxImages images;
     uint32_t m_width;
     uint32_t m_height;
 
     int maxSamples = 32;
+    float temporalStabilityFactor = 1.0f;
+
+    void initializeImages(vk::raii::CommandBuffer& cmd);
+    void requestReset();
+    vk::ImageView getOutputRadianceView() const;
 
     void updateReprojDescriptorSets(
         vk::ImageView inputRadiance,
@@ -99,18 +112,21 @@ public:
 
     void updateResolvDescriptorSets(vk::ImageView inputRoughness);
 
-    void dispatchDenoiser(vk::raii::CommandBuffer& cmd, uint32_t frameIndex, uint32_t width, uint32_t height, vk::Image srcDepth, vk::Image srcNormal, vk::Image srcRoughness);
+    void dispatchDenoiser(vk::raii::CommandBuffer& cmd, uint32_t frameSlot, uint32_t width, uint32_t height, vk::Image srcDepth, vk::Image srcNormal, vk::Image srcRoughness);
 
-    void updateConstantsBuffer(glm::mat4 view, glm::mat4 proj, glm::mat4 prevViewProj);
+    void updateConstantsBuffer(uint32_t frameSlot, glm::mat4 view, glm::mat4 proj, glm::mat4 prevViewProj);
 private:
-    bool m_initialLayoutTransitionDone = false;
+    bool m_needReset = false;
+    uint32_t m_pingPongIndex = 0;
+    vk::Format m_depthFormat = vk::Format::eD32Sfloat;
     vk::raii::Device* device;
     vk::raii::PhysicalDevice* physicalDevice;
     vk::raii::CommandPool* commandPool;
 
     vk::raii::Buffer        constantsBuffer       = nullptr;
     vk::raii::DeviceMemory  constantsBufferMemory = nullptr;
-    std::vector<void*>      constantsBuffersMapped;
+    void*                   constantsBufferMapped = nullptr;
+    vk::DeviceSize          constantsSlotSize     = 0;
 
     vk::raii::Sampler linearSampler = nullptr;
 
@@ -121,6 +137,7 @@ private:
     std::array<std::vector<vk::raii::DescriptorSet>, 3> descriptorSets;
 
     void createDescriptorPool();
+    void clearAllImages(vk::raii::CommandBuffer& cmd, bool initialTransition);
 
     void createReprojShaderResources();
     void createPrefilShaderResources();

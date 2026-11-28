@@ -53,9 +53,6 @@ public:
 
     LevelData levelData;
 
-    bool enableRtao;
-    bool enableReflections;
-
     int playerIndex = ~0;
 private:
     Camera camera;

@@ -1,9 +1,13 @@
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <glm/gtc/quaternion.hpp>
 
+#include "imgui_internal.h"
 #include "vulkan_app.hpp"
 #include "modular_denoiser_backend.hh"
 
@@ -26,6 +30,10 @@ constexpr bool enableValidationLayers = true;
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_vulkan.h"
+
+#include "ngx_vk_extensions.hpp"
+
+#include "graphics_settings.hh"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -75,13 +83,62 @@ void VulkanApp::run()
     cleanup();
 }
 
+void VulkanApp::setFullscreen(bool enabled)
+{
+    if (enabled == isFullscreen || !window) {
+        return;
+    }
+
+    if (enabled) {
+        glfwGetWindowSize(window, &windowedWidth, &windowedHeight);
+        glfwGetWindowPos(window, &windowedPosX, &windowedPosY);
+
+        GLFWmonitor *monitor = glfwGetPrimaryMonitor();
+        const GLFWvidmode *mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
+        if (monitor && mode) {
+            glfwSetWindowMonitor(window, monitor, 0, 0, mode->width, mode->height, mode->refreshRate);
+            isFullscreen = true;
+            graphicsSettings.fullscreen = true;
+        }
+    } else {
+        glfwSetWindowMonitor(
+            window,
+            nullptr,
+            windowedPosX,
+            windowedPosY,
+            std::max(windowedWidth, 320),
+            std::max(windowedHeight, 240),
+            0);
+        isFullscreen = false;
+        graphicsSettings.fullscreen = false;
+    }
+}
+
+vk::Extent2D VulkanApp::computeModularRenderExtent(vk::Extent2D displayExtent) const
+{
+    const uint32_t targetH = graphicsSettings.targetRenderHeight;
+    if (targetH == 0 || targetH >= displayExtent.height || displayExtent.height == 0) {
+        return displayExtent;
+    }
+
+    const double scale = static_cast<double>(targetH) / static_cast<double>(displayExtent.height);
+    uint32_t w = static_cast<uint32_t>(std::lround(static_cast<double>(displayExtent.width) * scale));
+    uint32_t h = targetH;
+
+    // Dimensions paires (min 2) pour les blocs 2x2 de reflections.slang et les mipmaps
+    w = std::max(2u, w & ~1u);
+    h = std::max(2u, h & ~1u);
+
+    w = std::min(w, displayExtent.width);
+    h = std::min(h, displayExtent.height);
+
+    return vk::Extent2D{.width = w, .height = h};
+}
+
 // process all input: query GLFW whether relevant keys are pressed/released this frame and react accordingly
 // ---------------------------------------------------------------------------------------------------------
 void VulkanApp::processInput(GLFWwindow *window)
 {
-    static bool isFullscreen = false;
-    static int windowedWidth, windowedHeight, windowedPosX, windowedPosY;
-
     if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS)
         glfwSetWindowShouldClose(window, true);
 
@@ -89,23 +146,12 @@ void VulkanApp::processInput(GLFWwindow *window)
         logicEngine->updatePlayerMovement(window, physicsWorld.get(), deltaTime);
     }
 
-    if (glfwGetKey(window, GLFW_KEY_F11) == GLFW_PRESS)
-    {
-        if (!isFullscreen)
-        {
-            glfwGetWindowSize(window, &windowedWidth, &windowedHeight);
-            glfwGetWindowPos(window, &windowedPosX, &windowedPosY);
-
-            const GLFWvidmode *mode = glfwGetVideoMode(glfwGetPrimaryMonitor());
-            glfwSetWindowMonitor(window, glfwGetPrimaryMonitor(), 0, 0, mode->width, mode->height, mode->refreshRate);
-        }
-        else
-        {
-            glfwSetWindowMonitor(window, NULL, windowedPosX, windowedPosY, windowedWidth, windowedHeight, 0);
-        }
-        isFullscreen = !isFullscreen;
-        sleep_ms(100);
+    static bool f11PressedLastFrame = false;
+    bool f11Pressed = glfwGetKey(window, GLFW_KEY_F11) == GLFW_PRESS;
+    if (f11Pressed && !f11PressedLastFrame) {
+        setFullscreen(!isFullscreen);
     }
+    f11PressedLastFrame = f11Pressed;
 
     static bool tabPressedLastFrame = false;
     bool tabPressed = glfwGetKey(window, GLFW_KEY_TAB) == GLFW_PRESS;
@@ -197,10 +243,7 @@ void VulkanApp::initVulkan()
 
     createLightBuffers();
     createUniformBuffers();
-    createRenderTargets();
-    createReflectionResources();
-    createGIResources();
-    initReconstructionBackend();
+    rebuildReconstructionPipeline();
     createBackgroundTexture();
 
     createDescriptorPool();
@@ -240,6 +283,9 @@ void VulkanApp::createInstance()
             throw std::runtime_error("Required extension not supported: " + std::string(extension));
         }
     }
+
+    std::vector<std::string> ngxInstExtStorage;
+    NgxVkHelpers::appendRequiredInstanceExtensions(ngxInstExtStorage, extensions);
 
     vk::InstanceCreateInfo createInfo{};
     createInfo.pApplicationInfo = &appInfo;
@@ -376,12 +422,33 @@ void VulkanApp::createLogicalDevice()
             {.accelerationStructure = true},
             {.rayQuery = true}};
 
+    auto availProps = physicalDevice.enumerateDeviceExtensionProperties();
+    std::vector<VkExtensionProperties> availVkProps;
+    availVkProps.reserve(availProps.size());
+    for (const auto &p : availProps)
+    {
+        availVkProps.push_back(static_cast<VkExtensionProperties>(p));
+    }
+
+    std::vector<const char *> enabledExts = requiredDeviceExtension;
+    std::vector<std::string> ngxDevExtStorage;
+    dlssSupported = NgxVkHelpers::appendSupportedDeviceExtensions(
+        *instance, *physicalDevice, availVkProps, ngxDevExtStorage, enabledExts);
+
+#ifdef ENABLE_DLSS
+    if (dlssSupported)
+    {
+        activeReconstructionMode = ReconstructionMode::DlssRR;
+        pendingReconstructionMode = ReconstructionMode::DlssRR;
+    }
+#endif
+
     vk::DeviceCreateInfo deviceCreateInfo{
         .pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>(),
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &deviceQueueCreateInfo,
-        .enabledExtensionCount = static_cast<uint32_t>(requiredDeviceExtension.size()),
-        .ppEnabledExtensionNames = requiredDeviceExtension.data()};
+        .enabledExtensionCount = static_cast<uint32_t>(enabledExts.size()),
+        .ppEnabledExtensionNames = enabledExts.data()};
 
     device = vk::raii::Device(physicalDevice, deviceCreateInfo);
     graphicsQueue = vk::raii::Queue(device, graphicsIndex, 0);
@@ -776,7 +843,7 @@ void VulkanApp::createSyncObjects()
         renderFinishedSemaphores.emplace_back(device, vk::SemaphoreCreateInfo());
     }
 
-    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    for (size_t i = 0; i < size_t(MAX_FRAMES_IN_FLIGHT); i++)
     {
         presentCompleteSemaphores.emplace_back(device, vk::SemaphoreCreateInfo());
         inFlightFences.emplace_back(device, vk::FenceCreateInfo{.flags = vk::FenceCreateFlagBits::eSignaled});
@@ -810,7 +877,7 @@ void VulkanApp::createTlas()
     tlasScratchBuffers.clear();
     tlasScratchBuffersMemory.clear();
 
-    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    for (size_t i = 0; i < size_t(MAX_FRAMES_IN_FLIGHT); i++)
     {
         auto [instBuf, instMem] = VulkanUtils::createBuffer(
             device, physicalDevice, bufferSize,
@@ -900,7 +967,7 @@ void VulkanApp::createLightBuffers() {
     lightBuffersMemory.clear();
     lightBuffersMapped.clear();
 
-    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    for (size_t i = 0; i < size_t(MAX_FRAMES_IN_FLIGHT); i++)
     {
         auto [buffer, bufferMem] = VulkanUtils::createBuffer(
             device,
@@ -923,7 +990,7 @@ void VulkanApp::createUniformBuffers()
 
     vk::DeviceSize bufferSize = sizeof(CameraUBO);
 
-    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    for (size_t i = 0; i < size_t(MAX_FRAMES_IN_FLIGHT); i++)
     {
         auto [buffer, bufferMem] = VulkanUtils::createBuffer(
             device,
@@ -939,7 +1006,7 @@ void VulkanApp::createUniformBuffers()
     }
 }
 
-void VulkanApp::createRenderTargets()
+void VulkanApp::createRenderTargets(vk::Extent2D renderExtent, vk::Extent2D displayExtent)
 {
     vk::Format colorFormat = findSupportedFormat(
         {vk::Format::eR16G16B16A16Sfloat, vk::Format::eR8G8B8A8Unorm, vk::Format::eB8G8R8A8Unorm},
@@ -956,8 +1023,8 @@ void VulkanApp::createRenderTargets()
     renderTargets.create(
         device,
         physicalDevice,
-        swapChainExtent,
-        swapChainExtent,
+        renderExtent,
+        displayExtent,
         colorFormat,
         gbufferFormat,
         depthFormat,
@@ -1050,13 +1117,16 @@ void VulkanApp::createGIResources()
     giPipelineLayout = nullptr;
     giDescriptorSetLayout = nullptr;
 
-    std::array<vk::DescriptorSetLayoutBinding, 6> bindings = {
+    std::array<vk::DescriptorSetLayoutBinding, 9> bindings = {
         vk::DescriptorSetLayoutBinding{.binding = 0, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
         vk::DescriptorSetLayoutBinding{.binding = 1, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
         vk::DescriptorSetLayoutBinding{.binding = 2, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
         vk::DescriptorSetLayoutBinding{.binding = 3, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
         vk::DescriptorSetLayoutBinding{.binding = 4, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        vk::DescriptorSetLayoutBinding{.binding = 5, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}
+        vk::DescriptorSetLayoutBinding{.binding = 5, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 6, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 7, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 8, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}
     };
 
     vk::DescriptorSetLayoutCreateInfo layoutInfo{
@@ -1085,8 +1155,8 @@ void VulkanApp::createGIResources()
     giPipeline = vk::raii::Pipeline(device, nullptr, pipelineInfo);
 
     std::array<vk::DescriptorPoolSize, 2> poolSizes = {
-        vk::DescriptorPoolSize{.type = vk::DescriptorType::eSampledImage, .descriptorCount = 3},
-        vk::DescriptorPoolSize{.type = vk::DescriptorType::eStorageImage, .descriptorCount = 3}
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eSampledImage, .descriptorCount = 4},
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eStorageImage, .descriptorCount = 5}
     };
     vk::DescriptorPoolCreateInfo poolInfo{
         .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
@@ -1108,30 +1178,454 @@ void VulkanApp::createGIResources()
     vk::DescriptorImageInfo outRawGiInfo{.imageView = *renderTargets.rawDiffuseGI.view, .imageLayout = vk::ImageLayout::eGeneral};
     vk::DescriptorImageInfo outViewZInfo{.imageView = *renderTargets.viewZ.view, .imageLayout = vk::ImageLayout::eGeneral};
     vk::DescriptorImageInfo outNormalRoughnessInfo{.imageView = *renderTargets.normalRoughness.view, .imageLayout = vk::ImageLayout::eGeneral};
+    vk::DescriptorImageInfo directColorInfo{.imageView = *renderTargets.directLighting.view, .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo outShadowPenumbraInfo{.imageView = *renderTargets.rawShadowPenumbra.view, .imageLayout = vk::ImageLayout::eGeneral};
+    vk::DescriptorImageInfo outShadowTranslucencyInfo{.imageView = *renderTargets.rawShadowTranslucency.view, .imageLayout = vk::ImageLayout::eGeneral};
 
-    std::array<vk::WriteDescriptorSet, 6> writes = {
+    std::array<vk::WriteDescriptorSet, 9> writes = {
         vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &depthInfo},
         vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &normalInfo},
         vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &roughnessInfo},
         vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 3, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outRawGiInfo},
         vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 4, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outViewZInfo},
-        vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outNormalRoughnessInfo}
+        vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outNormalRoughnessInfo},
+        vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 6, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &directColorInfo},
+        vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 7, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outShadowPenumbraInfo},
+        vk::WriteDescriptorSet{.dstSet = *giDescriptorSet, .dstBinding = 8, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &outShadowTranslucencyInfo}
     };
     device.updateDescriptorSets(writes, nullptr);
 }
 
-void VulkanApp::initReconstructionBackend()
+void VulkanApp::createTransmissiveResources()
 {
-    if (!reconstructionBackend) {
-        reconstructionBackend = std::make_unique<ModularDenoiserBackend>(
-            device, physicalDevice, commandPool, graphicsQueue);
+    transmissiveDescriptorSet = nullptr;
+    transmissivePipeline = nullptr;
+    transmissivePipelineLayout = nullptr;
+    transmissiveDescriptorSetLayout = nullptr;
+    transmissiveDescriptorPool = nullptr;
+    transmissiveBgSampler = nullptr;
+
+    vk::SamplerCreateInfo bgSamplerInfo{
+        .magFilter = vk::Filter::eLinear,
+        .minFilter = vk::Filter::eLinear,
+        .mipmapMode = vk::SamplerMipmapMode::eLinear,
+        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+        .mipLodBias = 0.0f,
+        .anisotropyEnable = vk::False,
+        .maxAnisotropy = 1.0f,
+        .compareEnable = vk::False,
+        .minLod = 0.0f,
+        .maxLod = static_cast<float>(renderTargets.backgroundHDR.mipLevels)};
+    transmissiveBgSampler = vk::raii::Sampler(device, bgSamplerInfo);
+
+    std::array<vk::DescriptorSetLayoutBinding, 2> bindings = {
+        vk::DescriptorSetLayoutBinding{.binding = 0, .descriptorType = vk::DescriptorType::eCombinedImageSampler, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment},
+        vk::DescriptorSetLayoutBinding{.binding = 1, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eFragment}
+    };
+
+    vk::DescriptorSetLayoutCreateInfo layoutInfo{
+        .bindingCount = static_cast<uint32_t>(bindings.size()),
+        .pBindings = bindings.data()};
+    transmissiveDescriptorSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
+
+    vk::PushConstantRange pushConstantRange{
+        .stageFlags = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment,
+        .offset = 0,
+        .size = sizeof(MeshPushConstants)};
+
+    std::array<vk::DescriptorSetLayout, 3> setLayouts = {
+        *descriptorSetLayout,                     // Set 0 (Caméra, TLAS, InstanceData, Sky, Lights)
+        *textureManager.getDescriptorSetLayout(), // Set 1 (Textures bindless)
+        *transmissiveDescriptorSetLayout          // Set 2 (backgroundHDR mipmappé + viewZ)
+    };
+
+    vk::PipelineLayoutCreateInfo pipelineLayoutInfo{
+        .setLayoutCount = static_cast<uint32_t>(setLayouts.size()),
+        .pSetLayouts = setLayouts.data(),
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &pushConstantRange};
+    transmissivePipelineLayout = vk::raii::PipelineLayout(device, pipelineLayoutInfo);
+
+    vk::raii::ShaderModule shaderModule = VulkanUtils::createShaderModule(VulkanUtils::readFile("builddir/transmissive.spv"), device);
+    vk::PipelineShaderStageCreateInfo vertShaderStageInfo{
+        .stage = vk::ShaderStageFlagBits::eVertex, .module = shaderModule, .pName = "vertMain"};
+    vk::PipelineShaderStageCreateInfo fragShaderStageInfo{
+        .stage = vk::ShaderStageFlagBits::eFragment, .module = shaderModule, .pName = "fragMain"};
+    vk::PipelineShaderStageCreateInfo shaderStages[] = {vertShaderStageInfo, fragShaderStageInfo};
+
+    std::vector<vk::DynamicState> dynamicStates = {
+        vk::DynamicState::eViewport,
+        vk::DynamicState::eScissor,
+        vk::DynamicState::eVertexInputEXT};
+
+    vk::PipelineDynamicStateCreateInfo dynamicState{
+        .dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()),
+        .pDynamicStates = dynamicStates.data()};
+
+    vk::PipelineVertexInputStateCreateInfo vertexInputInfo{};
+    vk::PipelineInputAssemblyStateCreateInfo inputAssembly{.topology = vk::PrimitiveTopology::eTriangleList};
+    vk::PipelineViewportStateCreateInfo viewportState{.viewportCount = 1, .scissorCount = 1};
+
+    vk::PipelineRasterizationStateCreateInfo rasterizer{
+        .depthClampEnable = vk::False,
+        .rasterizerDiscardEnable = vk::False,
+        .polygonMode = vk::PolygonMode::eFill,
+        .cullMode = vk::CullModeFlagBits::eNone,
+        .frontFace = vk::FrontFace::eCounterClockwise,
+        .depthBiasEnable = vk::False,
+        .lineWidth = 1.0f};
+
+    vk::PipelineMultisampleStateCreateInfo multisampling{
+        .rasterizationSamples = msaaSamples,
+        .sampleShadingEnable = vk::False};
+
+    vk::PipelineColorBlendAttachmentState colorBlendAttachment{
+        .blendEnable = vk::False,
+        .colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+                          vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA};
+    vk::PipelineColorBlendStateCreateInfo colorBlending{
+        .logicOpEnable = vk::False,
+        .logicOp = vk::LogicOp::eCopy,
+        .attachmentCount = 1,
+        .pAttachments = &colorBlendAttachment};
+
+    vk::PipelineDepthStencilStateCreateInfo depthStencil{
+        .depthTestEnable = vk::True,
+        .depthWriteEnable = vk::True,
+        .depthCompareOp = vk::CompareOp::eLessOrEqual,
+        .depthBoundsTestEnable = vk::False,
+        .stencilTestEnable = vk::False};
+
+    vk::Format hdrFormat = vk::Format::eR16G16B16A16Sfloat;
+    vk::StructureChain<vk::GraphicsPipelineCreateInfo, vk::PipelineRenderingCreateInfo> pipelineCreateInfoChain = {
+        {.stageCount = 2,
+         .pStages = shaderStages,
+         .pVertexInputState = &vertexInputInfo,
+         .pInputAssemblyState = &inputAssembly,
+         .pViewportState = &viewportState,
+         .pRasterizationState = &rasterizer,
+         .pMultisampleState = &multisampling,
+         .pDepthStencilState = &depthStencil,
+         .pColorBlendState = &colorBlending,
+         .pDynamicState = &dynamicState,
+         .layout = *transmissivePipelineLayout,
+         .renderPass = nullptr},
+        {.colorAttachmentCount = 1,
+         .pColorAttachmentFormats = &hdrFormat,
+         .depthAttachmentFormat = findDepthFormat()}};
+
+    transmissivePipeline = vk::raii::Pipeline(device, nullptr, pipelineCreateInfoChain.get<vk::GraphicsPipelineCreateInfo>());
+
+    std::array<vk::DescriptorPoolSize, 2> poolSizes = {
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eCombinedImageSampler, .descriptorCount = 1},
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eSampledImage, .descriptorCount = 1}
+    };
+    vk::DescriptorPoolCreateInfo poolInfo{
+        .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = 1,
+        .poolSizeCount = static_cast<uint32_t>(poolSizes.size()),
+        .pPoolSizes = poolSizes.data()};
+    transmissiveDescriptorPool = vk::raii::DescriptorPool(device, poolInfo);
+
+    vk::DescriptorSetLayout rawLayout = *transmissiveDescriptorSetLayout;
+    vk::DescriptorSetAllocateInfo allocInfo{
+        .descriptorPool = *transmissiveDescriptorPool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &rawLayout};
+    transmissiveDescriptorSet = std::move(device.allocateDescriptorSets(allocInfo).front());
+
+    vk::DescriptorImageInfo bgInfo{
+        .sampler = *transmissiveBgSampler,
+        .imageView = *renderTargets.backgroundHDR.view,
+        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorImageInfo viewZInfo{
+        .imageView = *renderTargets.viewZ.view,
+        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+
+    std::array<vk::WriteDescriptorSet, 2> writes = {
+        vk::WriteDescriptorSet{.dstSet = *transmissiveDescriptorSet, .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &bgInfo},
+        vk::WriteDescriptorSet{.dstSet = *transmissiveDescriptorSet, .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &viewZInfo}
+    };
+    device.updateDescriptorSets(writes, nullptr);
+}
+
+void VulkanApp::createTonemapResources()
+{
+    tonemapDescriptorSets.clear();
+    tonemapPipeline = nullptr;
+    tonemapPipelineLayout = nullptr;
+    tonemapDescriptorSetLayout = nullptr;
+    tonemapDescriptorPool = nullptr;
+    tonemapSampler = nullptr;
+
+    vk::SamplerCreateInfo samplerInfo{
+        .magFilter = vk::Filter::eLinear,
+        .minFilter = vk::Filter::eLinear,
+        .mipmapMode = vk::SamplerMipmapMode::eNearest,
+        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+        .mipLodBias = 0.0f,
+        .anisotropyEnable = vk::False,
+        .maxAnisotropy = 1.0f,
+        .compareEnable = vk::False,
+        .minLod = 0.0f,
+        .maxLod = 0.0f};
+    tonemapSampler = vk::raii::Sampler(device, samplerInfo);
+
+    std::array<vk::DescriptorSetLayoutBinding, 2> bindings = {
+        vk::DescriptorSetLayoutBinding{.binding = 0, .descriptorType = vk::DescriptorType::eCombinedImageSampler, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 1, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}
+    };
+
+    vk::DescriptorSetLayoutCreateInfo layoutInfo{
+        .bindingCount = static_cast<uint32_t>(bindings.size()),
+        .pBindings = bindings.data()};
+    tonemapDescriptorSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
+
+    vk::PushConstantRange pushConstantRange{
+        .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        .offset = 0,
+        .size = sizeof(uint32_t)};
+
+    vk::PipelineLayoutCreateInfo pipelineLayoutInfo{
+        .setLayoutCount = 1,
+        .pSetLayouts = &(*tonemapDescriptorSetLayout),
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &pushConstantRange};
+    tonemapPipelineLayout = vk::raii::PipelineLayout(device, pipelineLayoutInfo);
+
+    vk::raii::ShaderModule shaderModule = VulkanUtils::createShaderModule(VulkanUtils::readFile("builddir/tonemap.spv"), device);
+    vk::ComputePipelineCreateInfo pipelineInfo{
+        .stage = vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eCompute,
+            .module = *shaderModule,
+            .pName = "main"},
+        .layout = *tonemapPipelineLayout};
+    tonemapPipeline = vk::raii::Pipeline(device, nullptr, pipelineInfo);
+
+    const uint32_t imageCount = static_cast<uint32_t>(swapChainImageViews.size());
+    std::array<vk::DescriptorPoolSize, 2> poolSizes = {
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eCombinedImageSampler, .descriptorCount = imageCount},
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eStorageImage, .descriptorCount = imageCount}
+    };
+    vk::DescriptorPoolCreateInfo poolInfo{
+        .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = imageCount,
+        .poolSizeCount = static_cast<uint32_t>(poolSizes.size()),
+        .pPoolSizes = poolSizes.data()};
+    tonemapDescriptorPool = vk::raii::DescriptorPool(device, poolInfo);
+
+    std::vector<vk::DescriptorSetLayout> layouts(imageCount, *tonemapDescriptorSetLayout);
+    vk::DescriptorSetAllocateInfo allocInfo{
+        .descriptorPool = *tonemapDescriptorPool,
+        .descriptorSetCount = imageCount,
+        .pSetLayouts = layouts.data()};
+    tonemapDescriptorSets = device.allocateDescriptorSets(allocInfo);
+
+    for (uint32_t i = 0; i < imageCount; ++i) {
+        vk::DescriptorImageInfo hdrInfo{
+            .sampler = *tonemapSampler,
+            .imageView = *renderTargets.opaqueSceneHDR.view,
+            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+        vk::DescriptorImageInfo swapchainInfo{
+            .imageView = *swapChainImageViews[i],
+            .imageLayout = vk::ImageLayout::eGeneral};
+
+        std::array<vk::WriteDescriptorSet, 2> writes = {
+            vk::WriteDescriptorSet{.dstSet = *tonemapDescriptorSets[i], .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &hdrInfo},
+            vk::WriteDescriptorSet{.dstSet = *tonemapDescriptorSets[i], .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &swapchainInfo}
+        };
+        device.updateDescriptorSets(writes, nullptr);
+    }
+}
+
+void VulkanApp::createBlurMipsResources()
+{
+    blurMipsDescriptorSets.clear();
+    blurMipsPipeline = nullptr;
+    blurMipsPipelineLayout = nullptr;
+    blurMipsDescriptorSetLayout = nullptr;
+    blurMipsDescriptorPool = nullptr;
+    blurMipsSampler = nullptr;
+
+    const uint32_t mipLevels = renderTargets.backgroundHDR.mipLevels;
+    if (mipLevels <= 1) {
+        return;
     }
 
-    reconstructionBackend->resize(
-        renderTargets.renderExtent,
-        renderTargets.displayExtent,
-        renderTargets,
-        static_cast<uint32_t>(swapChainImageViews.size()));
+    vk::SamplerCreateInfo samplerInfo{
+        .magFilter = vk::Filter::eLinear,
+        .minFilter = vk::Filter::eLinear,
+        .mipmapMode = vk::SamplerMipmapMode::eNearest,
+        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+        .mipLodBias = 0.0f,
+        .anisotropyEnable = vk::False,
+        .maxAnisotropy = 1.0f,
+        .compareEnable = vk::False,
+        .minLod = 0.0f,
+        .maxLod = 0.0f};
+    blurMipsSampler = vk::raii::Sampler(device, samplerInfo);
+
+    std::array<vk::DescriptorSetLayoutBinding, 2> bindings = {
+        vk::DescriptorSetLayoutBinding{.binding = 0, .descriptorType = vk::DescriptorType::eCombinedImageSampler, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 1, .descriptorType = vk::DescriptorType::eStorageImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}
+    };
+
+    vk::DescriptorSetLayoutCreateInfo layoutInfo{
+        .bindingCount = static_cast<uint32_t>(bindings.size()),
+        .pBindings = bindings.data()};
+    blurMipsDescriptorSetLayout = vk::raii::DescriptorSetLayout(device, layoutInfo);
+
+    vk::PushConstantRange pushConstantRange{
+        .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        .offset = 0,
+        .size = sizeof(uint32_t) * 3};
+
+    vk::PipelineLayoutCreateInfo pipelineLayoutInfo{
+        .setLayoutCount = 1,
+        .pSetLayouts = &(*blurMipsDescriptorSetLayout),
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &pushConstantRange};
+    blurMipsPipelineLayout = vk::raii::PipelineLayout(device, pipelineLayoutInfo);
+
+    vk::raii::ShaderModule shaderModule = VulkanUtils::createShaderModule(VulkanUtils::readFile("builddir/blur_mips.spv"), device);
+    vk::ComputePipelineCreateInfo pipelineInfo{
+        .stage = vk::PipelineShaderStageCreateInfo{
+            .stage = vk::ShaderStageFlagBits::eCompute,
+            .module = *shaderModule,
+            .pName = "main"},
+        .layout = *blurMipsPipelineLayout};
+    blurMipsPipeline = vk::raii::Pipeline(device, nullptr, pipelineInfo);
+
+    const uint32_t passCount = (mipLevels - 1) * 2;
+    std::array<vk::DescriptorPoolSize, 2> poolSizes = {
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eCombinedImageSampler, .descriptorCount = passCount},
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eStorageImage, .descriptorCount = passCount}
+    };
+    vk::DescriptorPoolCreateInfo poolInfo{
+        .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
+        .maxSets = passCount,
+        .poolSizeCount = static_cast<uint32_t>(poolSizes.size()),
+        .pPoolSizes = poolSizes.data()};
+    blurMipsDescriptorPool = vk::raii::DescriptorPool(device, poolInfo);
+
+    std::vector<vk::DescriptorSetLayout> layouts(passCount, *blurMipsDescriptorSetLayout);
+    vk::DescriptorSetAllocateInfo allocInfo{
+        .descriptorPool = *blurMipsDescriptorPool,
+        .descriptorSetCount = passCount,
+        .pSetLayouts = layouts.data()};
+    blurMipsDescriptorSets = device.allocateDescriptorSets(allocInfo);
+
+    for (uint32_t mip = 1; mip < mipLevels; ++mip) {
+        const uint32_t hIdx = (mip - 1) * 2;
+        const uint32_t vIdx = hIdx + 1;
+
+        vk::DescriptorImageInfo hSrcInfo{
+            .sampler = *blurMipsSampler,
+            .imageView = *renderTargets.backgroundHDRMipViews[mip - 1],
+            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+        vk::DescriptorImageInfo hDstInfo{
+            .imageView = *renderTargets.backgroundHDRScratchMipViews[mip],
+            .imageLayout = vk::ImageLayout::eGeneral};
+        std::array<vk::WriteDescriptorSet, 2> hWrites = {
+            vk::WriteDescriptorSet{.dstSet = *blurMipsDescriptorSets[hIdx], .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &hSrcInfo},
+            vk::WriteDescriptorSet{.dstSet = *blurMipsDescriptorSets[hIdx], .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &hDstInfo}
+        };
+        device.updateDescriptorSets(hWrites, nullptr);
+
+        vk::DescriptorImageInfo vSrcInfo{
+            .sampler = *blurMipsSampler,
+            .imageView = *renderTargets.backgroundHDRScratchMipViews[mip],
+            .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+        vk::DescriptorImageInfo vDstInfo{
+            .imageView = *renderTargets.backgroundHDRMipViews[mip],
+            .imageLayout = vk::ImageLayout::eGeneral};
+        std::array<vk::WriteDescriptorSet, 2> vWrites = {
+            vk::WriteDescriptorSet{.dstSet = *blurMipsDescriptorSets[vIdx], .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eCombinedImageSampler, .pImageInfo = &vSrcInfo},
+            vk::WriteDescriptorSet{.dstSet = *blurMipsDescriptorSets[vIdx], .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageImage, .pImageInfo = &vDstInfo}
+        };
+        device.updateDescriptorSets(vWrites, nullptr);
+    }
+}
+
+void VulkanApp::initReconstructionBackend()
+{
+    vk::Extent2D renderExtent = swapChainExtent;
+#ifdef ENABLE_DLSS
+    if (activeReconstructionMode == ReconstructionMode::DlssRR && dlssSupported) {
+        if (!dynamic_cast<DlssRRBackend*>(reconstructionBackend.get())) {
+            auto dlss = std::make_unique<DlssRRBackend>(instance, physicalDevice, device, commandPool, graphicsQueue);
+            if (dlss->isAvailable()) {
+                dlss->setQualityMode(pendingDlssQuality);
+                dlss->setModelPreset(pendingDlssPreset);
+                reconstructionBackend = std::move(dlss);
+            } else {
+                activeReconstructionMode = ReconstructionMode::Modular;
+                pendingReconstructionMode = ReconstructionMode::Modular;
+                dlssSupported = false;
+            }
+        }
+        if (auto* dlss = dynamic_cast<DlssRRBackend*>(reconstructionBackend.get())) {
+            dlss->setQualityMode(pendingDlssQuality);
+            dlss->setModelPreset(pendingDlssPreset);
+            renderExtent = dlss->queryOptimalRenderExtent(swapChainExtent, pendingDlssQuality);
+        }
+    }
+#endif
+    if (activeReconstructionMode == ReconstructionMode::Modular) {
+        if (!dynamic_cast<ModularDenoiserBackend*>(reconstructionBackend.get())) {
+            reconstructionBackend = std::make_unique<ModularDenoiserBackend>(device, physicalDevice, commandPool, graphicsQueue);
+        }
+        renderExtent = computeModularRenderExtent(swapChainExtent);
+    }
+
+    // Crée renderTargets avec renderExtent (interne) et swapChainExtent (affichage)
+    createRenderTargets(renderExtent, swapChainExtent);
+    createReflectionResources();
+    createGIResources();
+    try {
+        reconstructionBackend->resize(renderExtent, swapChainExtent, renderTargets, static_cast<uint32_t>(swapChainImageViews.size()));
+    } catch (const std::exception& e) {
+#ifdef ENABLE_DLSS
+        if (activeReconstructionMode == ReconstructionMode::DlssRR) {
+            std::cerr << "[DLSS-RR] Echec d'initialisation, bascule automatique sur Modulaire (FFX + NRD) : "
+                      << e.what() << std::endl;
+            activeReconstructionMode = ReconstructionMode::Modular;
+            pendingReconstructionMode = ReconstructionMode::Modular;
+            dlssSupported = false;
+            renderExtent = computeModularRenderExtent(swapChainExtent);
+            reconstructionBackend = std::make_unique<ModularDenoiserBackend>(device, physicalDevice, commandPool, graphicsQueue);
+            createRenderTargets(renderExtent, swapChainExtent);
+            createReflectionResources();
+            createGIResources();
+            reconstructionBackend->resize(renderExtent, swapChainExtent, renderTargets, static_cast<uint32_t>(swapChainImageViews.size()));
+        } else {
+            throw;
+        }
+#else
+        throw;
+#endif
+    }
+
+    // Applique le mip-LOD bias négatif uniquement pour DLSS-RR (upscaling temporel) ;
+    // en mode Modulaire (upscaling spatial), un biais négatif créerait du scintillement.
+    float mipBias = (useDlssBackend() && renderExtent.width < swapChainExtent.width)
+        ? (std::log2(static_cast<float>(renderExtent.width) / static_cast<float>(swapChainExtent.width)) - 1.0f)
+        : 0.0f;
+    textureManager.setMipLodBias(mipBias);
+}
+
+void VulkanApp::rebuildReconstructionPipeline()
+{
+    initReconstructionBackend();
+    createTransmissiveResources();
+    createTonemapResources();
+    createBlurMipsResources();
 }
 
 void VulkanApp::createDescriptorPool()
@@ -1161,7 +1655,7 @@ void VulkanApp::createDescriptorSets()
     cameraDescriptorSets.clear();
     cameraDescriptorSets = device.allocateDescriptorSets(allocInfo);
 
-    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    for (size_t i = 0; i < size_t(MAX_FRAMES_IN_FLIGHT); i++)
     {
         // Binding 0 : La Caméra
         vk::DescriptorBufferInfo bufferInfo{
@@ -1256,10 +1750,7 @@ void VulkanApp::recreateSwapChain()
     cleanupSwapChain();
     createSwapChain();
     createImageViews();
-    createRenderTargets();
-    createReflectionResources();
-    createGIResources();
-    initReconstructionBackend();
+    rebuildReconstructionPipeline();
 }
 
 void VulkanApp::cleanup()
@@ -1321,6 +1812,27 @@ void VulkanApp::cleanup()
     giPipelineLayout = nullptr;
     giDescriptorSetLayout = nullptr;
     giDescriptorPool = nullptr;
+
+    transmissiveDescriptorSet = nullptr;
+    transmissivePipeline = nullptr;
+    transmissivePipelineLayout = nullptr;
+    transmissiveDescriptorSetLayout = nullptr;
+    transmissiveDescriptorPool = nullptr;
+    transmissiveBgSampler = nullptr;
+
+    tonemapDescriptorSets.clear();
+    tonemapPipeline = nullptr;
+    tonemapPipelineLayout = nullptr;
+    tonemapDescriptorSetLayout = nullptr;
+    tonemapDescriptorPool = nullptr;
+    tonemapSampler = nullptr;
+
+    blurMipsDescriptorSets.clear();
+    blurMipsPipeline = nullptr;
+    blurMipsPipelineLayout = nullptr;
+    blurMipsDescriptorSetLayout = nullptr;
+    blurMipsDescriptorPool = nullptr;
+    blurMipsSampler = nullptr;
 
     renderTargets.reset();
 
@@ -1536,6 +2048,44 @@ static void applyCustomTheme(int themeIndex) {
     }
 }
 
+void applyPreset(QualityPreset preset) {
+    GraphicsSettings settings;
+
+    switch (preset) {
+        case QualityPreset::Low:
+            settings.preset = QualityPreset::Low;
+            settings.reflectionRoughnessCutoff = 0.35;
+            settings.giMaxDistance = 15.0f;
+            settings.maxLocalLights = 3;
+            settings.fullResReflections = false;
+            break;
+        case QualityPreset::Medium:
+            settings.preset = QualityPreset::Medium;
+            settings.reflectionRoughnessCutoff = 0.55;
+            settings.giMaxDistance = 30.0f;
+            settings.maxLocalLights = 4;
+            settings.fullResReflections = false;
+            break;
+        case QualityPreset::High:
+            settings.preset = QualityPreset::High;
+            settings.reflectionRoughnessCutoff = 0.72;
+            settings.giMaxDistance = 50.0f;
+            settings.maxLocalLights = 8;
+            settings.fullResReflections = true;
+            break;
+        case QualityPreset::Ultra:
+            settings.preset = QualityPreset::Ultra;
+            settings.reflectionRoughnessCutoff = 0.90;
+            settings.giMaxDistance = 80.0f;
+            settings.maxLocalLights = 10;
+            settings.fullResReflections = true;
+            break;
+        case QualityPreset::Custom:
+            // Appliquer les paramètres personnalisés
+            break;
+    }
+}
+
 void VulkanApp::renderUI()
 {
     ImGui_ImplVulkan_NewFrame();
@@ -1544,7 +2094,7 @@ void VulkanApp::renderUI()
 
     // Historique FPS
     fpsHistory[fpsHistoryOffset] = ImGui::GetIO().Framerate;
-    fpsHistoryOffset = (fpsHistoryOffset + 1) % 100;
+    fpsHistoryOffset = (fpsHistoryOffset + 1) % 1000;
 
     // Masquer le panneau de paramètres lorsque l'on est en jeu (uiMode == false)
     if (!uiMode) {
@@ -1581,25 +2131,127 @@ void VulkanApp::renderUI()
 
             // TAB 1: GRAPHISMES & SHADERS
             if (ImGui::BeginTabItem("Graphismes")) {
-                ImGui::TextColored(ImVec4(0.4f, 0.9f, 1.0f, 1.0f), "--- Caméra & Vision ---");
-                if (camera) {
-                    ImGui::SliderFloat("Champ de Vision (FOV)", &camera->Zoom, 10.0f, 120.0f, "%.1f°");
+                const char* modes[] = { "Modulaire (AMD FFX + NVIDIA NRD)", "NVIDIA DLSS" };
+                int currentMode = static_cast<int>(pendingReconstructionMode);
+                if (!dlssSupported) ImGui::BeginDisabled();
+                if (ImGui::Combo("Backend de reconstruction", &currentMode, modes, 2)) {
+                    pendingReconstructionMode = static_cast<ReconstructionMode>(currentMode);
+                    reconstructionRebuildPending = true;
                 }
-
-                ImGui::Separator();
+                if (!dlssSupported) {
+                    ImGui::EndDisabled();
+                    ImGui::TextDisabled("(DLSS indisponible sur ce GPU/driver)");
+                }
                 if (reconstructionBackend) {
                     reconstructionBackend->renderDebugUI();
+#ifdef ENABLE_DLSS
+                    if (auto* dlss = dynamic_cast<DlssRRBackend*>(reconstructionBackend.get())) {
+                        if (dlss->consumeConfigChanged()) {
+                            pendingDlssQuality = dlss->getQualityMode();
+                            pendingDlssPreset = dlss->getModelPreset();
+                            reconstructionRebuildPending = true;
+                        }
+                    }
+#endif
                 }
-
-                ImGui::Separator();
-                ImGui::TextColored(ImVec4(0.3f, 0.9f, 0.5f, 1.0f), "--- Ray-Tracing & Effets ---");
-                ImGui::Checkbox("Activer l'Occlusion Ambiante Ray-Tracée (RTAO)", &logicEngine->enableRtao);
-                ImGui::Checkbox("Activer les Réflexions Ray-Tracing", &logicEngine->enableReflections);
 
                 ImGui::Separator();
                 ImGui::TextColored(ImVec4(0.8f, 0.8f, 0.8f, 1.0f), "--- Paramètres de Résolution & Rendu ---");
-                ImGui::Text("Résolution Rendu : %u x %u px", renderTargets.renderExtent.width, renderTargets.renderExtent.height);
-                ImGui::Text("Résolution Affichage : %u x %u px", renderTargets.displayExtent.width, renderTargets.displayExtent.height);
+
+                bool fullscreenUi = isFullscreen;
+                if (ImGui::Checkbox("Plein écran (F11)", &fullscreenUi)) {
+                    setFullscreen(fullscreenUi);
+                }
+
+                // Sélecteur de résolution interne pour le mode Modulaire (permet ex. 1080p en plein écran 4K)
+                const bool dlssSelected = (pendingReconstructionMode == ReconstructionMode::DlssRR && dlssSupported);
+                uint32_t maxSelectableHeight = swapChainExtent.height;
+                uint32_t refAspectW = swapChainExtent.width;
+                uint32_t refAspectH = swapChainExtent.height;
+                if (GLFWmonitor *monitor = glfwGetPrimaryMonitor()) {
+                    if (const GLFWvidmode *vidMode = glfwGetVideoMode(monitor)) {
+                        if (static_cast<uint32_t>(vidMode->height) > maxSelectableHeight) {
+                            maxSelectableHeight = static_cast<uint32_t>(vidMode->height);
+                            if (!isFullscreen) {
+                                refAspectW = static_cast<uint32_t>(vidMode->width);
+                                refAspectH = static_cast<uint32_t>(vidMode->height);
+                            }
+                        }
+                    }
+                }
+
+                static constexpr std::array<uint32_t, 6> kStandardHeights = {2160u, 1440u, 1080u, 900u, 720u, 540u};
+                std::vector<uint32_t> heightChoices;
+                std::vector<std::string> heightLabels;
+                heightChoices.push_back(0u);
+                heightLabels.push_back("Natif (" + std::to_string(swapChainExtent.width) + "x" + std::to_string(swapChainExtent.height) + ")");
+
+                const double refAspect = (refAspectH > 0) ? (static_cast<double>(refAspectW) / static_cast<double>(refAspectH)) : (16.0 / 9.0);
+                for (uint32_t h : kStandardHeights) {
+                    if (h < maxSelectableHeight) {
+                        uint32_t approxW = std::max(2u, static_cast<uint32_t>(std::lround(static_cast<double>(h) * refAspect)) & ~1u);
+                        heightChoices.push_back(h);
+                        std::string label = std::to_string(h) + "p (" + std::to_string(approxW) + "x" + std::to_string(h) + ")";
+                        if (h >= swapChainExtent.height) {
+                            label += " [plein écran]";
+                        }
+                        heightLabels.push_back(std::move(label));
+                    }
+                }
+
+                int selectedIdx = 0;
+                for (size_t i = 0; i < heightChoices.size(); ++i) {
+                    if (heightChoices[i] == graphicsSettings.targetRenderHeight) {
+                        selectedIdx = static_cast<int>(i);
+                        break;
+                    }
+                }
+
+                if (dlssSelected) ImGui::BeginDisabled();
+                if (ImGui::BeginCombo("Résolution de rendu", heightLabels[selectedIdx].c_str())) {
+                    for (size_t i = 0; i < heightChoices.size(); ++i) {
+                        const bool isSelected = (static_cast<int>(i) == selectedIdx);
+                        if (ImGui::Selectable(heightLabels[i].c_str(), isSelected)) {
+                            graphicsSettings.targetRenderHeight = heightChoices[i];
+                            reconstructionRebuildPending = true;
+                        }
+                        if (isSelected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                if (dlssSelected) {
+                    ImGui::EndDisabled();
+                    ImGui::TextDisabled("(En mode DLSS, la résolution de rendu est gérée par le mode qualité DLSS)");
+                }
+
+                const float renderScalePct = (renderTargets.displayExtent.height > 0)
+                    ? (100.0f * static_cast<float>(renderTargets.renderExtent.height) / static_cast<float>(renderTargets.displayExtent.height))
+                    : 100.0f;
+                ImGui::Text("Résolution Rendu : %u x %u px (%.0f%%)",
+                            renderTargets.renderExtent.width,
+                            renderTargets.renderExtent.height,
+                            renderScalePct);
+                ImGui::Text("Résolution Affichage : %u x %u px",
+                            renderTargets.displayExtent.width,
+                            renderTargets.displayExtent.height);
+                if (!useDlssBackend() &&
+                    (renderTargets.renderExtent.width < renderTargets.displayExtent.width ||
+                     renderTargets.renderExtent.height < renderTargets.displayExtent.height)) {
+                    ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.5f, 1.0f), "Upscaling spatial actif : Catmull-Rom 5-taps");
+                }
+
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(0.8f, 0.8f, 0.8f, 1.0f), "--- Fréquence d'Affichage ---");
+                ImGui::Text("Taux de rafraîchissement (FPS) : %.1f", ImGui::GetIO().Framerate);
+                ImGui::Text("Temps d'affichage (Frametime) : %.3f ms", 1000.0f / ImGui::GetIO().Framerate);
+                ImGui::PlotLines("Historique FPS", fpsHistory, 1000, fpsHistoryOffset, nullptr, 0.0f, 90.0f, ImVec2(0, 70));
+                
+                ImGui::Separator();
+                ImGui::Text("Résolution Swapchain : %u x %u px", swapChainExtent.width, swapChainExtent.height);
+                ImGui::Text("Modèles 3D chargés : %zu", models.size());
+            
 
                 ImGui::EndTabItem();
             }
@@ -1657,19 +2309,6 @@ void VulkanApp::renderUI()
                 float elevationDeg = std::asin(std::clamp(sunDir.y, -1.0f, 1.0f)) * (180.0f / 3.14159265f);
                 ImGui::Text("Élévation du Soleil : %.1f° (%s)", elevationDeg, elevationDeg > 0.0f ? "Jour" : "Nuit");
 
-                ImGui::EndTabItem();
-            }
-
-            // TAB 3: PERFORMANCES
-            if (ImGui::BeginTabItem("Performances")) {
-                ImGui::Text("Taux de rafraîchissement (FPS) : %.1f", ImGui::GetIO().Framerate);
-                ImGui::Text("Temps d'affichage (Frametime) : %.3f ms", 1000.0f / ImGui::GetIO().Framerate);
-                ImGui::PlotLines("Historique FPS", fpsHistory, 100, fpsHistoryOffset, nullptr, 0.0f, 160.0f, ImVec2(0, 70));
-                
-                ImGui::Separator();
-                ImGui::Text("Résolution Swapchain : %u x %u px", swapChainExtent.width, swapChainExtent.height);
-                ImGui::Text("Modèles 3D chargés : %zu", models.size());
-                
                 ImGui::EndTabItem();
             }
 

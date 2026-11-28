@@ -10,11 +10,14 @@ struct CameraUBO {
     float time;
     float4 sunDir;
     float4 sunColor;
-    uint enableReflections;
-    uint enableRtao;
     uint lightCount;
     uint frameCounter;
     float4x4 invViewProj;
+    float4x4 projNoJitter;        // Projection Vulkan SANS jitter (pour Motion Vectors)
+    float4x4 invViewProjNoJitter; // Optionnel si tu veux reconstruire P non-jitteré
+    float2 jitterOffset;         // Jitter sub-pixel courant [-0.5, +0.5]
+    uint fullResReflections;               // 1 en mode DLSS-RR, 0 en mode FFX (blocs 2x2)
+    uint _padDlss;
 };
 
 struct Light {
@@ -83,6 +86,23 @@ void getTangentSpace(float3 N, out float3 T, out float3 B) {
 
 float3 orient_to_world(float3 H_local, float3 N, float3 T, float3 B) {
     return H_local.x * T + H_local.y * B + H_local.z * N;
+}
+
+float3 sampleCone(float3 L, float coneAngle, inout uint seed) {
+    if (coneAngle <= 0.0) {
+        return L;
+    }
+
+    float3 T, B;
+    getTangentSpace(L, T, B);
+
+    float r = sqrt(next_rand(seed));
+    float theta = next_rand(seed) * 2.0 * PI;
+    float sin_angle = r * sin(min(coneAngle, PI * 0.5));
+    float cos_angle = sqrt(max(0.0, 1.0 - sin_angle * sin_angle));
+
+    float3 offset = float3(cos(theta) * sin_angle, sin(theta) * sin_angle, cos_angle);
+    return normalize(orient_to_world(offset, L, T, B));
 }
 
 float3 ImportanceSampleGGX(float2 Xi, float roughness) {

@@ -21,6 +21,7 @@ class TextureManager {
         void init(vk::raii::Device& device, vk::raii::PhysicalDevice& physicalDevice, vk::raii::CommandPool& commandPool, vk::raii::Queue& graphicsQueue);
         void cleanup();
         uint32_t loadTexture(const tinygltf::Model& texture, int textureIndex, const std::string& modelPath, bool isSRGB = true);
+        void setMipLodBias(float bias);
 
         const vk::raii::DescriptorSetLayout& getDescriptorSetLayout() const { return descriptorSetLayout; }
         const vk::raii::DescriptorSet& getDescriptorSet() const { return descriptorSet; }

@@ -184,17 +184,18 @@ void FFX_DNSR_Reflections_PickReprojection(int2            dispatch_thread_id,  
         const float       history_num_samples       = FFX_DNSR_Reflections_SampleNumSamplesHistory(surface_reprojection_uv);
 
         // Choose reprojection uv based on similarity to the local neighborhood.
-        if (hit_normal_similarity > FFX_DNSR_REFLECTIONS_REPROJECTION_NORMAL_SIMILARITY_THRESHOLD  // Candidate for mirror reflection parallax
+        float hit_history_depth        = FFX_DNSR_Reflections_SampleDepthHistory(hit_reprojection_uv);
+        float hit_history_linear_depth = FFX_DNSR_Reflections_GetLinearDepth(hit_reprojection_uv, hit_history_depth);
+        if (all(hit_reprojection_uv > 0.0) && all(hit_reprojection_uv < 1.0)
+            && hit_history_depth < 1.0
+            && abs(hit_history_linear_depth - linear_depth) / max(linear_depth, 1.0e-4) < 0.2
+            && hit_normal_similarity > FFX_DNSR_REFLECTIONS_REPROJECTION_NORMAL_SIMILARITY_THRESHOLD  // Candidate for mirror reflection parallax
             && hit_normal_similarity + 1.0e-3 > surface_normal_similarity                          //
             && abs(hit_roughness - roughness) < abs(surface_roughness - roughness) + 1.0e-3        //
             && dot2(hit_history - local_neighborhood.mean) < FFX_DNSR_REFLECTIONS_REPROJECT_SURFACE_DISCARD_VARIANCE_WEIGHT * max(length(local_neighborhood.variance), 0.05) // Variance check for animated reflections!
         ) {
             history_normal                 = hit_normal;
-            float hit_history_depth        = FFX_DNSR_Reflections_SampleDepthHistory(hit_reprojection_uv);
-            float hit_history_linear_depth = FFX_DNSR_Reflections_GetLinearDepth(hit_reprojection_uv, hit_history_depth);
-            // Hack: The depth at hit_reprojection_uv is different from the depth at the current uv because they are different points on the mirror.
-            // If we use hit_history_linear_depth, GetDisocclusionFactor will reject the history, destroying temporal accumulation for reflections!
-            // By forcing history_linear_depth = linear_depth, we bypass the depth rejection and allow perfectly tracked reflections to accumulate.
+            // Allow parallax-tracked reflections on coplanar/nearby reflector points without failing strict depth disocclusion
             history_linear_depth           = linear_depth;
             reprojection_uv                = hit_reprojection_uv;
             reprojection                   = hit_history;
@@ -314,7 +315,8 @@ void FFX_DNSR_Reflections_Reproject(int2 dispatch_thread_id, int2 group_thread_i
         if (all(reprojection_uv > 0.0) && all(reprojection_uv < 1.0)) {
             min16float prev_variance = FFX_DNSR_Reflections_SampleVarianceHistory(reprojection_uv);
             num_samples              = FFX_DNSR_Reflections_SampleNumSamplesHistory(reprojection_uv) * disocclusion_factor;
-            min16float s_max_samples = max(8.0, max_samples * FFX_DNSR_REFLECTIONS_SAMPLES_FOR_ROUGHNESS(roughness));
+            min16float min_samples   = (roughness < 0.01) ? 4.0 : 8.0;
+            min16float s_max_samples = max(min_samples, max_samples * FFX_DNSR_REFLECTIONS_SAMPLES_FOR_ROUGHNESS(roughness));
             num_samples              = min(s_max_samples, num_samples + 1);
             min16float new_variance  = FFX_DNSR_Reflections_ComputeTemporalVariance(radiance.xyz, reprojection.xyz);
             if (disocclusion_factor < FFX_DNSR_REFLECTIONS_DISOCCLUSION_THRESHOLD) {
@@ -334,6 +336,10 @@ void FFX_DNSR_Reflections_Reproject(int2 dispatch_thread_id, int2 group_thread_i
             FFX_DNSR_Reflections_StoreVariance(dispatch_thread_id, 1.0);
             FFX_DNSR_Reflections_StoreNumSamples(dispatch_thread_id, 1.0);
         }
+    } else {
+        FFX_DNSR_Reflections_StoreRadianceReprojected(dispatch_thread_id, radiance);
+        FFX_DNSR_Reflections_StoreVariance(dispatch_thread_id, 0.0);
+        FFX_DNSR_Reflections_StoreNumSamples(dispatch_thread_id, 1.0);
     }
     
     // Downsample 8x8 -> 1 radiance using groupshared memory

@@ -36,6 +36,25 @@ import vulkan_hpp;
 
 class TextureManager;
 
+enum class MaterialPassFilter {
+    All,
+    Opaque,       // transmission <= 0.1f
+    Transmissive  // transmission > 0.1f
+};
+
+inline constexpr float kTransmissionThreshold = 0.1f;
+
+class GltfPrimitive;
+
+struct TransmissiveDrawItem {
+    const GltfPrimitive* primitive = nullptr;
+    vk::raii::Buffer* vertexBuffer = nullptr;
+    vk::raii::Buffer* indexBuffer = nullptr;
+    glm::mat4 modelMatrix{1.0f};
+    glm::mat4 prevModelMatrix{1.0f};
+    float distSq = 0.0f;
+};
+
 struct ModelPushConstants {
     glm::mat4 model;
     glm::mat4 prevModel;
@@ -65,6 +84,7 @@ private:
     double metallic_factor;
     double roughness_factor;
     double transmission_factor;
+    double ior_factor = 1.5;
     double emissive_factor[3];
 
     std::optional<uint32_t> baseColorTextureIndex;
@@ -76,6 +96,8 @@ public:
     float getMetallic() const { return metallic_factor; }
     float getRoughness() const { return roughness_factor; }
     float getTransmission() const { return transmission_factor; }
+    float getIor() const { return static_cast<float>(ior_factor); }
+    bool isTransmissive() const { return transmission_factor > static_cast<double>(kTransmissionThreshold); }
     glm::vec3 getEmissive() const { return glm::vec3(emissive_factor[0], emissive_factor[1], emissive_factor[2]); }
     void setEmissive(const glm::vec3& emissive) {
         emissive_factor[0] = emissive.x;
@@ -139,9 +161,32 @@ public:
         primitives.push_back(std::move(primitive));
     }
     
-    void draw(vk::raii::CommandBuffer& commandBuffer, vk::raii::PipelineLayout& pipelineLayout, vk::raii::Buffer& globalVertexBuffer, glm::mat4 modelMatrix, glm::mat4 prevModelMatrix) const {
-        for (auto& primitive : primitives) {
+    void draw(vk::raii::CommandBuffer& commandBuffer, vk::raii::PipelineLayout& pipelineLayout, vk::raii::Buffer& globalVertexBuffer, glm::mat4 modelMatrix, glm::mat4 prevModelMatrix, MaterialPassFilter filter = MaterialPassFilter::All) const {
+        for (const auto& primitive : primitives) {
+            const bool isTransmissive = primitive.getMaterial().isTransmissive();
+            if ((filter == MaterialPassFilter::Opaque && isTransmissive) ||
+                (filter == MaterialPassFilter::Transmissive && !isTransmissive)) {
+                continue;
+            }
             primitive.draw(commandBuffer, pipelineLayout, globalVertexBuffer, modelMatrix, prevModelMatrix);
+        }
+    }
+
+    void collectTransmissiveDraws(std::vector<TransmissiveDrawItem>& outDraws, vk::raii::Buffer& globalVertexBuffer, vk::raii::Buffer& globalIndexBuffer, glm::mat4 modelMatrix, glm::mat4 prevModelMatrix, const glm::vec3& cameraPos) const {
+        for (const auto& primitive : primitives) {
+            if (!primitive.getMaterial().isTransmissive()) {
+                continue;
+            }
+            const glm::vec3 worldCenter = glm::vec3(modelMatrix * glm::vec4(primitive.getLocalCenter(), 1.0f));
+            const glm::vec3 diff = worldCenter - cameraPos;
+            outDraws.push_back(TransmissiveDrawItem{
+                .primitive = &primitive,
+                .vertexBuffer = &globalVertexBuffer,
+                .indexBuffer = &globalIndexBuffer,
+                .modelMatrix = modelMatrix,
+                .prevModelMatrix = prevModelMatrix,
+                .distSq = glm::dot(diff, diff)
+            });
         }
     }
 
@@ -183,18 +228,33 @@ public:
     // Constructeur simple sans Vulkan
     GltfNode(GltfModel& model, tinygltf::Model& root, int nodeIndex, glm::mat4 parent_node_transform);
 
-    void draw(vk::raii::CommandBuffer& commandBuffer, vk::raii::PipelineLayout& pipelineLayout, glm::mat4 parentMatrix, glm::mat4 prevParentMatrix, vk::raii::Buffer& globalVertexBuffer, bool isSkinned, glm::mat4 rootTransform, glm::mat4 prevRootTransform) const {
+    void draw(vk::raii::CommandBuffer& commandBuffer, vk::raii::PipelineLayout& pipelineLayout, glm::mat4 parentMatrix, glm::mat4 prevParentMatrix, vk::raii::Buffer& globalVertexBuffer, bool isSkinned, glm::mat4 rootTransform, glm::mat4 prevRootTransform, MaterialPassFilter filter = MaterialPassFilter::All) const {
         glm::mat4 prevGlobalTransform = prevParentMatrix * node_transform;
         glm::mat4 globalTransform = parentMatrix * node_transform;
 
         if (mesh) {
             glm::mat4 renderTransform = isSkinned ? rootTransform : globalTransform;
             glm::mat4 prevRenderTransform = isSkinned ? prevRootTransform : prevGlobalTransform;
-            mesh->draw(commandBuffer, pipelineLayout, globalVertexBuffer, renderTransform, prevRenderTransform);
+            mesh->draw(commandBuffer, pipelineLayout, globalVertexBuffer, renderTransform, prevRenderTransform, filter);
         }
 
         for (auto& child : children) {
-            child.draw(commandBuffer, pipelineLayout, globalTransform, prevGlobalTransform, globalVertexBuffer, isSkinned, rootTransform, prevRootTransform);
+            child.draw(commandBuffer, pipelineLayout, globalTransform, prevGlobalTransform, globalVertexBuffer, isSkinned, rootTransform, prevRootTransform, filter);
+        }
+    }
+
+    void collectTransmissiveDraws(std::vector<TransmissiveDrawItem>& outDraws, glm::mat4 parentMatrix, glm::mat4 prevParentMatrix, vk::raii::Buffer& globalVertexBuffer, vk::raii::Buffer& globalIndexBuffer, bool isSkinned, glm::mat4 rootTransform, glm::mat4 prevRootTransform, const glm::vec3& cameraPos) const {
+        glm::mat4 prevGlobalTransform = prevParentMatrix * node_transform;
+        glm::mat4 globalTransform = parentMatrix * node_transform;
+
+        if (mesh) {
+            glm::mat4 renderTransform = isSkinned ? rootTransform : globalTransform;
+            glm::mat4 prevRenderTransform = isSkinned ? prevRootTransform : prevGlobalTransform;
+            mesh->collectTransmissiveDraws(outDraws, globalVertexBuffer, globalIndexBuffer, renderTransform, prevRenderTransform, cameraPos);
+        }
+
+        for (const auto& child : children) {
+            child.collectTransmissiveDraws(outDraws, globalTransform, prevGlobalTransform, globalVertexBuffer, globalIndexBuffer, isSkinned, rootTransform, prevRootTransform, cameraPos);
         }
     }
 
@@ -334,7 +394,7 @@ public:
     JPH::ShapeSettings* getMeshShape() const;
     JPH::ShapeSettings* getBoxShape() const;
 
-    void draw(vk::raii::CommandBuffer& commandBuffer, vk::raii::PipelineLayout& pipelineLayout) {
+    void draw(vk::raii::CommandBuffer& commandBuffer, vk::raii::PipelineLayout& pipelineLayout, MaterialPassFilter filter = MaterialPassFilter::All) {
         commandBuffer.bindIndexBuffer(*globalIndexBuffer, 0, vk::IndexType::eUint32);
 
         bool isSkinned = !skeletons.empty();
@@ -343,7 +403,18 @@ public:
         glm::mat4 prevRootMatrix = previousModelTransform * staticTransform;
 
         for (auto& node : rootNodes) {
-            node.draw(commandBuffer, pipelineLayout, rootMatrix, prevRootMatrix, vertexBuffer, isSkinned, rootMatrix, prevRootMatrix);
+            node.draw(commandBuffer, pipelineLayout, rootMatrix, prevRootMatrix, vertexBuffer, isSkinned, rootMatrix, prevRootMatrix, filter);
+        }
+    }
+
+    void collectTransmissiveDraws(std::vector<TransmissiveDrawItem>& outDraws, const glm::vec3& cameraPos) {
+        bool isSkinned = !skeletons.empty();
+        vk::raii::Buffer& vertexBuffer = isSkinned ? outputVertexBuffer : inputVertexBuffer;
+        glm::mat4 rootMatrix = modelTransform * staticTransform;
+        glm::mat4 prevRootMatrix = previousModelTransform * staticTransform;
+
+        for (const auto& node : rootNodes) {
+            node.collectTransmissiveDraws(outDraws, rootMatrix, prevRootMatrix, vertexBuffer, globalIndexBuffer, isSkinned, rootMatrix, prevRootMatrix, cameraPos);
         }
     }
 

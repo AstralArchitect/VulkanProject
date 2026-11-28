@@ -29,8 +29,6 @@ struct CameraConfig {
 };
 
 struct GraphicsConfig {
-    bool enableReflections = true;
-    bool enableRtao = true;
     int ffxMaxSamples = 16;
 };
 
@@ -131,8 +129,6 @@ namespace LevelLoader {
                 // Graphics parameters
                 if (env.contains("graphics")) {
                     const auto& gfx = env["graphics"];
-                    outLevelData.environment.graphics.enableReflections = gfx.value("enableReflections", true);
-                    outLevelData.environment.graphics.enableRtao = gfx.value("enableRtao", true);
                     outLevelData.environment.graphics.ffxMaxSamples = gfx.value("ffxMaxSamples", 16);
                 }
             }

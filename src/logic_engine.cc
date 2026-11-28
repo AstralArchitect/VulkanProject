@@ -329,10 +329,6 @@ void LogicEngine::loadModels(VulkanApp* app) {
     autoTimeCycle = levelData.environment.sun.autoTimeCycle;
     timeCycleSpeed = levelData.environment.sun.timeCycleSpeed;
 
-    // Graphisms
-    enableRtao = levelData.environment.graphics.enableRtao;
-    enableReflections = levelData.environment.graphics.enableReflections;
-
     // Load entities
     for (int i = 0; i < levelData.entities.size(); i++) {
         loadEntityFromLevel(

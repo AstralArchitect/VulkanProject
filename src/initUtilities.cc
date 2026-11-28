@@ -78,9 +78,7 @@ vk::SurfaceFormatKHR VulkanApp::chooseSwapSurfaceFormat(std::vector<vk::SurfaceF
 vk::PresentModeKHR VulkanApp::chooseSwapPresentMode(std::vector<vk::PresentModeKHR> const &availablePresentModes)
 {
     assert(std::ranges::any_of(availablePresentModes, [](auto presentMode) { return presentMode == vk::PresentModeKHR::eFifo; }));
-    return std::ranges::any_of(availablePresentModes, [](const vk::PresentModeKHR value) { return vk::PresentModeKHR::eMailbox == value; }) ?
-            vk::PresentModeKHR::eMailbox :
-            vk::PresentModeKHR::eFifo;
+    return vk::PresentModeKHR::eFifo;
 }
 
 vk::Extent2D VulkanApp::chooseSwapExtent(vk::SurfaceCapabilitiesKHR const &capabilities)

@@ -29,8 +29,12 @@ import vulkan_hpp;
 
 #include "camera.hpp"
 
+#include "graphics_settings.hh"
 #include "render_targets.hh"
 #include "reconstruction_backend.hh"
+#ifdef ENABLE_DLSS
+#include "dlss_rr_backend.hpp"
+#endif
 
 #include "physics_world.hpp"
 
@@ -75,7 +79,7 @@ public:
   bool physicsPaused = false;
   float physicsSpeed = 1.0f;
   int currentThemeIndex = 0;
-  float fpsHistory[100] = {0.0f};
+  float fpsHistory[1000] = {0.0f};
   int fpsHistoryOffset = 0;
 
 private:
@@ -94,13 +98,50 @@ private:
     alignas(16) float time;
     alignas(16) glm::vec4 sunDir;
     glm::vec4 sunColor;
-    uint32_t enableReflections;
-    uint32_t enableRtao;
     uint32_t lightCount;
     uint32_t frameCounter;
     alignas(16) glm::mat4 invViewProj;
+    alignas(16) glm::mat4 projNoJitter;     // Projection Vulkan SANS jitter (pour Motion Vectors)
+    alignas(16) glm::mat4 invViewProjNoJitter; // Optionnel si tu veux reconstruire P non-jitteré
+    alignas(8)  glm::vec2 jitterOffset;     // Jitter sub-pixel courant [-0.5, +0.5]
+    uint32_t fullResReflections;            // 1 en mode DLSS-RR, 0 en mode FFX (blocs 2x2)
+    uint32_t _padDlss;
   };
   using Light = ::Light;
+
+  enum class ReconstructionMode : int {
+      Modular = 0, // FFX Reflections + NRD REBLUR GI + NRD SIGMA Shadows
+      DlssRR  = 1  // NVIDIA DLSS 3.5+ Ray Reconstruction
+  };
+
+  bool dlssSupported = false;
+  ReconstructionMode activeReconstructionMode = ReconstructionMode::Modular;
+  ReconstructionMode pendingReconstructionMode = ReconstructionMode::Modular;
+  #ifdef ENABLE_DLSS
+  DlssQualityMode pendingDlssQuality = DlssQualityMode::Quality;
+  DlssModelPreset pendingDlssPreset = DlssModelPreset::DLSS_4_5;
+  #endif
+  bool reconstructionRebuildPending = false;
+  GraphicsSettings graphicsSettings{};
+
+  bool isFullscreen = false;
+  int windowedWidth = static_cast<int>(WIDTH);
+  int windowedHeight = static_cast<int>(HEIGHT);
+  int windowedPosX = 100;
+  int windowedPosY = 100;
+
+  void setFullscreen(bool enabled);
+  vk::Extent2D computeModularRenderExtent(vk::Extent2D displayExtent) const;
+
+  bool useDlssBackend() const {
+#ifdef ENABLE_DLSS
+      return activeReconstructionMode == ReconstructionMode::DlssRR &&
+             dlssSupported &&
+             dynamic_cast<const DlssRRBackend*>(reconstructionBackend.get()) != nullptr;
+#else
+      return false;
+#endif
+  }
 
   std::vector<const char *> requiredDeviceExtension = {
       vk::KHRSwapchainExtensionName,
@@ -157,6 +198,27 @@ private:
   vk::raii::PipelineLayout giPipelineLayout = nullptr;
   vk::raii::Pipeline giPipeline = nullptr;
   vk::raii::DescriptorSet giDescriptorSet = nullptr;
+
+  vk::raii::Sampler transmissiveBgSampler = nullptr;
+  vk::raii::DescriptorPool transmissiveDescriptorPool = nullptr;
+  vk::raii::DescriptorSetLayout transmissiveDescriptorSetLayout = nullptr;
+  vk::raii::PipelineLayout transmissivePipelineLayout = nullptr;
+  vk::raii::Pipeline transmissivePipeline = nullptr;
+  vk::raii::DescriptorSet transmissiveDescriptorSet = nullptr;
+
+  vk::raii::Sampler tonemapSampler = nullptr;
+  vk::raii::DescriptorPool tonemapDescriptorPool = nullptr;
+  vk::raii::DescriptorSetLayout tonemapDescriptorSetLayout = nullptr;
+  vk::raii::PipelineLayout tonemapPipelineLayout = nullptr;
+  vk::raii::Pipeline tonemapPipeline = nullptr;
+  std::vector<vk::raii::DescriptorSet> tonemapDescriptorSets;
+
+  vk::raii::Sampler blurMipsSampler = nullptr;
+  vk::raii::DescriptorPool blurMipsDescriptorPool = nullptr;
+  vk::raii::DescriptorSetLayout blurMipsDescriptorSetLayout = nullptr;
+  vk::raii::PipelineLayout blurMipsPipelineLayout = nullptr;
+  vk::raii::Pipeline blurMipsPipeline = nullptr;
+  std::vector<vk::raii::DescriptorSet> blurMipsDescriptorSets;
 
   VulkanUtils::BackgroundTexture backgroundTexture;
 
@@ -263,10 +325,15 @@ private:
   void createDescriptorPool();
   void createDescriptorSets();
 
-  void createRenderTargets();
+  void createRenderTargets(vk::Extent2D renderExtent, vk::Extent2D displayExtent);
   void createReflectionResources();
   void createGIResources();
+  void createTransmissiveResources();
+  void createTonemapResources();
+  void createBlurMipsResources();
+  void generateBackgroundHDRMipmaps(vk::raii::CommandBuffer &commandBuffer);
   void initReconstructionBackend();
+  void rebuildReconstructionPipeline();
 
   void loadModels();
 

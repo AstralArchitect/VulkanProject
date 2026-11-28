@@ -5,6 +5,8 @@
 #include "imgui.h"
 #include "vulkan_utils.hpp"
 
+extern const int MAX_FRAMES_IN_FLIGHT;
+
 ModularDenoiserBackend::ModularDenoiserBackend(
     vk::raii::Device& device,
     vk::raii::PhysicalDevice& physicalDevice,
@@ -15,6 +17,8 @@ ModularDenoiserBackend::ModularDenoiserBackend(
       commandPool(&commandPool),
       graphicsQueue(&graphicsQueue)
 {
+    nrdReblurSettings.enableAntiFirefly = true;
+    nrdSigmaSettings.maxStabilizedFrameNum = 5;
 }
 
 ModularDenoiserBackend::~ModularDenoiserBackend()
@@ -24,6 +28,7 @@ ModularDenoiserBackend::~ModularDenoiserBackend()
     compositionPipelineLayout = nullptr;
     compositionDescriptorSetLayout = nullptr;
     compositionDescriptorPool = nullptr;
+    nrdMgr.reset();
     ffxMgr.reset();
 }
 
@@ -35,20 +40,39 @@ void ModularDenoiserBackend::resize(
 {
     if (ffxMgr) {
         ffxMaxSamples = ffxMgr->maxSamples;
+        ffxTemporalStability = ffxMgr->temporalStabilityFactor;
+    }
+    if (nrdMgr) {
+        nrdReblurSettings = nrdMgr->getReblurSettings();
+        nrdSigmaSettings = nrdMgr->getSigmaSettings();
+        nrdSplitScreen = nrdMgr->getSplitScreen();
     }
 
     m_renderExtent = renderExtent;
     m_displayExtent = displayExtent;
 
     initFfx(renderExtent, rt);
+    nrdMgr.reset();
+    nrdMgr = std::make_unique<NRDMgr>(
+        *device,
+        *physicalDevice,
+        renderExtent.width,
+        renderExtent.height,
+        static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT));
+    nrdMgr->getReblurSettings() = nrdReblurSettings;
+    nrdMgr->getSigmaSettings() = nrdSigmaSettings;
+    nrdMgr->getSplitScreen() = nrdSplitScreen;
+    nrdMgr->requestReset();
+
     createCompositionResources(swapchainImageCount);
 }
 
 void ModularDenoiserBackend::initFfx(vk::Extent2D renderExtent, const RenderTargets& rt)
 {
     ffxMgr.reset();
-    ffxMgr = std::make_unique<FFXMgr>(*device, *physicalDevice, *commandPool, renderExtent.width, renderExtent.height);
+    ffxMgr = std::make_unique<FFXMgr>(*device, *physicalDevice, *commandPool, renderExtent.width, renderExtent.height, rt.depth.format);
     ffxMgr->maxSamples = ffxMaxSamples;
+    ffxMgr->temporalStabilityFactor = ffxTemporalStability;
 
     vk::CommandBufferAllocateInfo allocInfo{
         .commandPool = **commandPool,
@@ -57,44 +81,7 @@ void ModularDenoiserBackend::initFfx(vk::Extent2D renderExtent, const RenderTarg
     vk::raii::CommandBuffer cmd = std::move(device->allocateCommandBuffers(allocInfo).front());
     cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
 
-    auto transitionToGeneral = [&](const vk::raii::Image& image, vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor) {
-        vk::ImageMemoryBarrier2 barrier{
-            .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
-            .srcAccessMask = {},
-            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-            .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-            .oldLayout = vk::ImageLayout::eUndefined,
-            .newLayout = vk::ImageLayout::eGeneral,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = *image,
-            .subresourceRange = {
-                .aspectMask = aspect,
-                .baseMipLevel = 0,
-                .levelCount = 1,
-                .baseArrayLayer = 0,
-                .layerCount = 1}};
-        vk::DependencyInfo dependencyInfo{
-            .dependencyFlags = {},
-            .imageMemoryBarrierCount = 1,
-            .pImageMemoryBarriers = &barrier};
-        cmd.pipelineBarrier2(dependencyInfo);
-    };
-
-    transitionToGeneral(ffxMgr->images.ffxReprojectedRadianceImage);
-    transitionToGeneral(ffxMgr->images.ffxReprojectedVarianceImage);
-    transitionToGeneral(ffxMgr->images.ffxPrefilteredRadianceImage);
-    transitionToGeneral(ffxMgr->images.ffxPrefilteredVarianceImage);
-    transitionToGeneral(ffxMgr->images.ffxFinalVarianceImage);
-    transitionToGeneral(ffxMgr->images.ffxAverageRadianceImage);
-
-    for (int i = 0; i < 2; i++) {
-        transitionToGeneral(ffxMgr->images.ffxHistoryRadianceImages[i]);
-        transitionToGeneral(ffxMgr->images.ffxHistoryDepthImages[i], vk::ImageAspectFlagBits::eDepth);
-        transitionToGeneral(ffxMgr->images.ffxHistoryNormalImages[i]);
-        transitionToGeneral(ffxMgr->images.ffxHistoryRoughnessImages[i]);
-        transitionToGeneral(ffxMgr->images.ffxSampleCountImages[i]);
-    }
+    ffxMgr->initializeImages(cmd);
 
     cmd.end();
     vk::SubmitInfo submitInfo{.commandBufferCount = 1, .pCommandBuffers = &*cmd};
@@ -124,7 +111,7 @@ void ModularDenoiserBackend::createCompositionResources(uint32_t swapchainImageC
     compositionPipelineLayout = nullptr;
     compositionDescriptorSetLayout = nullptr;
 
-    std::array<vk::DescriptorSetLayoutBinding, 9> bindings = {
+    std::array<vk::DescriptorSetLayoutBinding, 11> bindings = {
         vk::DescriptorSetLayoutBinding{.binding = 0, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
         vk::DescriptorSetLayoutBinding{.binding = 1, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
         vk::DescriptorSetLayoutBinding{.binding = 2, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
@@ -133,7 +120,9 @@ void ModularDenoiserBackend::createCompositionResources(uint32_t swapchainImageC
         vk::DescriptorSetLayoutBinding{.binding = 5, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
         vk::DescriptorSetLayoutBinding{.binding = 6, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
         vk::DescriptorSetLayoutBinding{.binding = 7, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
-        vk::DescriptorSetLayoutBinding{.binding = 8, .descriptorType = vk::DescriptorType::eUniformBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}};
+        vk::DescriptorSetLayoutBinding{.binding = 8, .descriptorType = vk::DescriptorType::eUniformBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 9, .descriptorType = vk::DescriptorType::eSampledImage, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute},
+        vk::DescriptorSetLayoutBinding{.binding = 10, .descriptorType = vk::DescriptorType::eStorageBuffer, .descriptorCount = 1, .stageFlags = vk::ShaderStageFlagBits::eCompute}};
 
     vk::DescriptorSetLayoutCreateInfo layoutInfo{
         .bindingCount = static_cast<uint32_t>(bindings.size()),
@@ -161,10 +150,11 @@ void ModularDenoiserBackend::createCompositionResources(uint32_t swapchainImageC
         .layout = *compositionPipelineLayout};
     compositionPipeline = vk::raii::Pipeline(*device, nullptr, pipelineInfo);
 
-    std::array<vk::DescriptorPoolSize, 3> poolSizes = {
-        vk::DescriptorPoolSize{.type = vk::DescriptorType::eSampledImage, .descriptorCount = swapchainImageCount * 7},
+    std::array<vk::DescriptorPoolSize, 4> poolSizes = {
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eSampledImage, .descriptorCount = swapchainImageCount * 8},
         vk::DescriptorPoolSize{.type = vk::DescriptorType::eStorageImage, .descriptorCount = swapchainImageCount * 1},
-        vk::DescriptorPoolSize{.type = vk::DescriptorType::eUniformBuffer, .descriptorCount = swapchainImageCount * 1}};
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eUniformBuffer, .descriptorCount = swapchainImageCount * 1},
+        vk::DescriptorPoolSize{.type = vk::DescriptorType::eStorageBuffer, .descriptorCount = swapchainImageCount * 1}};
     vk::DescriptorPoolCreateInfo poolInfo{
         .flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
         .maxSets = swapchainImageCount,
@@ -186,7 +176,7 @@ void ModularDenoiserBackend::updateCompositionDescriptorSet(const FrameContext& 
         .imageView = *rt.directLighting.view,
         .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::DescriptorImageInfo reflectionInfo{
-        .imageView = *ffxMgr->images.ffxHistoryRadianceViews[((ctx.frameIndex % 2) + 1) % 2],
+        .imageView = ffxMgr->getOutputRadianceView(),
         .imageLayout = vk::ImageLayout::eGeneral};
     vk::DescriptorImageInfo normalInfo{
         .imageView = *rt.normal.view,
@@ -195,13 +185,13 @@ void ModularDenoiserBackend::updateCompositionDescriptorSet(const FrameContext& 
         .imageView = *rt.depth.view,
         .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::DescriptorImageInfo outputImageInfo{
-        .imageView = ctx.swapchainImageView,
+        .imageView = *rt.opaqueSceneHDR.view,
         .imageLayout = vk::ImageLayout::eGeneral};
     vk::DescriptorImageInfo roughnessInfo{
         .imageView = *rt.roughness.view,
         .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::DescriptorImageInfo diffuseGiInfo{
-        .imageView = *rt.rawDiffuseGI.view,
+        .imageView = (showRawGI || !nrdMgr) ? *rt.rawDiffuseGI.view : *rt.denoisedDiffuseGI.view,
         .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
     vk::DescriptorImageInfo albedoMetallicInfo{
         .imageView = *rt.albedoMetallic.view,
@@ -210,8 +200,16 @@ void ModularDenoiserBackend::updateCompositionDescriptorSet(const FrameContext& 
         .buffer = ctx.cameraUniformBuffer,
         .offset = 0,
         .range = VK_WHOLE_SIZE};
+    const bool useRawShadow = showRawShadow || !ctx.hasPrimaryDirectionalLight || !nrdMgr;
+    vk::DescriptorImageInfo sunShadowInfo{
+        .imageView = useRawShadow ? *rt.rawShadowTranslucency.view : *rt.denoisedShadow.view,
+        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::DescriptorBufferInfo lightBufInfo{
+        .buffer = ctx.lightBuffer,
+        .offset = 0,
+        .range = VK_WHOLE_SIZE};
 
-    std::array<vk::WriteDescriptorSet, 9> descriptorWrites = {
+    std::array<vk::WriteDescriptorSet, 11> descriptorWrites = {
         vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[ctx.swapchainImageIndex], .dstBinding = 0, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &directColorInfo},
         vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[ctx.swapchainImageIndex], .dstBinding = 1, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &reflectionInfo},
         vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[ctx.swapchainImageIndex], .dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &normalInfo},
@@ -220,7 +218,9 @@ void ModularDenoiserBackend::updateCompositionDescriptorSet(const FrameContext& 
         vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[ctx.swapchainImageIndex], .dstBinding = 5, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &roughnessInfo},
         vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[ctx.swapchainImageIndex], .dstBinding = 6, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &diffuseGiInfo},
         vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[ctx.swapchainImageIndex], .dstBinding = 7, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &albedoMetallicInfo},
-        vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[ctx.swapchainImageIndex], .dstBinding = 8, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &cameraUboInfo}};
+        vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[ctx.swapchainImageIndex], .dstBinding = 8, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eUniformBuffer, .pBufferInfo = &cameraUboInfo},
+        vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[ctx.swapchainImageIndex], .dstBinding = 9, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampledImage, .pImageInfo = &sunShadowInfo},
+        vk::WriteDescriptorSet{.dstSet = *compositionDescriptorSets[ctx.swapchainImageIndex], .dstBinding = 10, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &lightBufInfo}};
 
     device->updateDescriptorSets(descriptorWrites, nullptr);
 }
@@ -228,7 +228,7 @@ void ModularDenoiserBackend::updateCompositionDescriptorSet(const FrameContext& 
 void ModularDenoiserBackend::updateFrameConstants(const FrameContext& ctx)
 {
     if (ffxMgr) {
-        ffxMgr->updateConstantsBuffer(ctx.view, ctx.proj, ctx.prevViewProj);
+        ffxMgr->updateConstantsBuffer(ctx.frameIndex, ctx.view, ctx.proj, ctx.prevViewProj);
     }
 }
 
@@ -237,8 +237,8 @@ void ModularDenoiserBackend::execute(
     const FrameContext& ctx,
     RenderTargets& rt)
 {
-    // 1. Dénoyeur de réflexions FFX (uniquement si les réflexions sont activées)
-    if (ctx.enableReflections && ffxMgr) {
+    // 1. Dénoyeur de réflexions FFX
+    if (ffxMgr) {
         rt.rawSpecular.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
         rt.rayLength.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
         rt.depth.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
@@ -261,18 +261,42 @@ void ModularDenoiserBackend::execute(
         rt.roughness.overrideTrackedState(vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
     }
 
-    // 2. Composition finale + Tonemapping vers la swapchain
+    // 2. Dénoyeurs NVIDIA NRD (GI REBLUR_DIFFUSE + Ombres SIGMA_SHADOW_TRANSLUCENCY)
+    const bool runNrdDiffuse = nrdMgr != nullptr;
+    const bool runNrdShadow = ctx.hasPrimaryDirectionalLight && nrdMgr != nullptr;
+    if (runNrdDiffuse || runNrdShadow) {
+        if (runNrdShadow && !prevHasPrimaryLight) {
+            nrdMgr->requestReset();
+        }
+        nrdMgr->dispatch(cmd, ctx, rt, runNrdDiffuse, runNrdShadow);
+    }
+    prevHasPrimaryLight = ctx.hasPrimaryDirectionalLight;
+
+    // 3. Composition finale + Tonemapping vers la swapchain
     rt.directLighting.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
     rt.normal.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
     rt.depth.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
     rt.roughness.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
-    rt.rawDiffuseGI.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+    if (showRawGI || !nrdMgr) {
+        rt.rawDiffuseGI.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+    } else {
+        rt.denoisedDiffuseGI.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+    }
+    const bool useRawShadow = showRawShadow || !ctx.hasPrimaryDirectionalLight || !nrdMgr;
+    if (useRawShadow) {
+        rt.rawShadowTranslucency.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+    } else {
+        rt.denoisedShadow.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+    }
     rt.albedoMetallic.transition(cmd, vk::ImageLayout::eShaderReadOnlyOptimal, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderRead);
+    rt.opaqueSceneHDR.transition(cmd, vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eComputeShader, vk::AccessFlagBits2::eShaderWrite, true);
 
     cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *compositionPipeline);
     updateCompositionDescriptorSet(ctx, rt);
 
-    uint32_t compositionFlags = (ctx.isMenuOpen ? 1u : 0u) | (ctx.enableReflections ? 2u : 0u);
+    uint32_t compositionFlags =
+        (ctx.isMenuOpen ? 1u : 0u) |
+        (useRawShadow ? 4u : 0u);
     cmd.pushConstants<uint32_t>(*compositionPipelineLayout, vk::ShaderStageFlagBits::eCompute, 0, compositionFlags);
 
     cmd.bindDescriptorSets(
@@ -282,8 +306,8 @@ void ModularDenoiserBackend::execute(
         *compositionDescriptorSets[ctx.swapchainImageIndex],
         nullptr);
 
-    uint32_t groupCountX = (m_displayExtent.width + 15) / 16;
-    uint32_t groupCountY = (m_displayExtent.height + 15) / 16;
+    uint32_t groupCountX = (m_renderExtent.width + 15) / 16;
+    uint32_t groupCountY = (m_renderExtent.height + 15) / 16;
     cmd.dispatch(groupCountX, groupCountY, 1);
 }
 
@@ -293,6 +317,37 @@ void ModularDenoiserBackend::renderDebugUI()
     if (ffxMgr) {
         if (ImGui::SliderInt("FFX Réflexions maxSamples", &ffxMgr->maxSamples, 1, 64)) {
             ffxMaxSamples = ffxMgr->maxSamples;
+        }
+        if (ImGui::SliderFloat("FFX Réflexions stabilité", &ffxMgr->temporalStabilityFactor, 0.25f, 2.0f, "%.2f")) {
+            ffxTemporalStability = ffxMgr->temporalStabilityFactor;
+        }
+        if (ImGui::Button("Reset historique FFX")) {
+            ffxMgr->requestReset();
+        }
+    }
+    if (nrdMgr) {
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.4f, 1.0f), "--- NVIDIA NRD (GI REBLUR + Ombres SIGMA) ---");
+        ImGui::Checkbox("Afficher GI brute (sans NRD)", &showRawGI);
+        ImGui::Checkbox("Afficher ombres brutes (sans SIGMA)", &showRawShadow);
+        if (ImGui::SliderFloat("Split-screen NRD (Brut / Débruité)", &nrdMgr->getSplitScreen(), 0.0f, 1.0f, "%.2f")) {
+            nrdSplitScreen = nrdMgr->getSplitScreen();
+        }
+        int maxAccum = static_cast<int>(nrdMgr->getReblurSettings().maxAccumulatedFrameNum);
+        if (ImGui::SliderInt("REBLUR GI Frames max", &maxAccum, 1, static_cast<int>(nrd::REBLUR_MAX_HISTORY_FRAME_NUM))) {
+            nrdMgr->getReblurSettings().maxAccumulatedFrameNum = static_cast<uint32_t>(maxAccum);
+            nrdReblurSettings = nrdMgr->getReblurSettings();
+        }
+        if (ImGui::Checkbox("REBLUR GI Anti-Firefly", &nrdMgr->getReblurSettings().enableAntiFirefly)) {
+            nrdReblurSettings = nrdMgr->getReblurSettings();
+        }
+        int sigmaFrames = static_cast<int>(nrdMgr->getSigmaSettings().maxStabilizedFrameNum);
+        if (ImGui::SliderInt("SIGMA Ombres Frames stabilisées", &sigmaFrames, 0, static_cast<int>(nrd::SIGMA_MAX_HISTORY_FRAME_NUM))) {
+            nrdMgr->getSigmaSettings().maxStabilizedFrameNum = static_cast<uint32_t>(sigmaFrames);
+            nrdSigmaSettings = nrdMgr->getSigmaSettings();
+        }
+        if (ImGui::Button("Reset historique NRD")) {
+            nrdMgr->requestReset();
         }
     }
 }

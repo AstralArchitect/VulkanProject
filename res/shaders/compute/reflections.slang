@@ -19,44 +19,60 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID) {
     outReflection.GetDimensions(width, height);
     uint2 screenSize = uint2(width, height);
 
-    int2 blockOrigin = int2(dispatchThreadId.xy) * 2;
-    if (blockOrigin.x >= int(width) || blockOrigin.y >= int(height)) return;
+    int2 blockOrigin = int2(0, 0);
+    int2 samplePixel = int2(0, 0);
+    float depth = 1.0;
 
-    // Sous-pixel sélectionné selon la frame (cycle 2x2 : (0,0), (1,0), (0,1), (1,1))
-    int2 subOffset = int2(int(camera.frameCounter & 1u), int((camera.frameCounter >> 1u) & 1u));
-    int2 samplePixel = min(blockOrigin + subOffset, int2(screenSize) - 1);
+    if (camera.fullResReflections != 0) {
+        samplePixel = int2(dispatchThreadId.xy);
+        if (samplePixel.x >= int(width) || samplePixel.y >= int(height)) return;
 
-    float depth = inDepth.Load(int3(samplePixel, 0)).r;
-
-    // Si le sous-pixel choisi tombe sur le ciel, chercher un pixel géométrique dans le bloc 2x2
-    if (depth >= 1.0) {
-        bool found = false;
-        [unroll]
-        for (int dy = 0; dy < 2 && !found; ++dy) {
-            [unroll]
-            for (int dx = 0; dx < 2 && !found; ++dx) {
-                int2 candidate = min(blockOrigin + int2(dx, dy), int2(screenSize) - 1);
-                float d = inDepth.Load(int3(candidate, 0)).r;
-                if (d < 1.0) {
-                    samplePixel = candidate;
-                    depth = d;
-                    found = true;
-                }
-            }
+        depth = inDepth.Load(int3(samplePixel, 0)).r;
+        if (depth >= 1.0) {
+            outReflection[samplePixel] = float4(0.0, 0.0, 0.0, 1.0);
+            outRayLength[samplePixel] = float4(10000.0, 0.0, 0.0, 0.0);
+            return;
         }
-        if (!found) {
+    } else {
+        blockOrigin = int2(dispatchThreadId.xy) * 2;
+        if (blockOrigin.x >= int(width) || blockOrigin.y >= int(height)) return;
+
+        // Sous-pixel sélectionné selon la frame (cycle 2x2 : (0,0), (1,0), (0,1), (1,1))
+        int2 subOffset = int2(int(camera.frameCounter & 1u), int((camera.frameCounter >> 1u) & 1u));
+        samplePixel = min(blockOrigin + subOffset, int2(screenSize) - 1);
+
+        depth = inDepth.Load(int3(samplePixel, 0)).r;
+
+        // Si le sous-pixel choisi tombe sur le ciel, chercher un pixel géométrique dans le bloc 2x2
+        if (depth >= 1.0) {
+            bool found = false;
             [unroll]
-            for (int dy = 0; dy < 2; ++dy) {
+            for (int dy = 0; dy < 2 && !found; ++dy) {
                 [unroll]
-                for (int dx = 0; dx < 2; ++dx) {
-                    int2 p = blockOrigin + int2(dx, dy);
-                    if (p.x < int(width) && p.y < int(height)) {
-                        outReflection[p] = float4(0.0, 0.0, 0.0, 1.0);
-                        outRayLength[p] = float4(10000.0, 0.0, 0.0, 0.0);
+                for (int dx = 0; dx < 2 && !found; ++dx) {
+                    int2 candidate = min(blockOrigin + int2(dx, dy), int2(screenSize) - 1);
+                    float d = inDepth.Load(int3(candidate, 0)).r;
+                    if (d < 1.0) {
+                        samplePixel = candidate;
+                        depth = d;
+                        found = true;
                     }
                 }
             }
-            return;
+            if (!found) {
+                [unroll]
+                for (int dy = 0; dy < 2; ++dy) {
+                    [unroll]
+                    for (int dx = 0; dx < 2; ++dx) {
+                        int2 p = blockOrigin + int2(dx, dy);
+                        if (p.x < int(width) && p.y < int(height)) {
+                            outReflection[p] = float4(0.0, 0.0, 0.0, 1.0);
+                            outRayLength[p] = float4(10000.0, 0.0, 0.0, 0.0);
+                        }
+                    }
+                }
+                return;
+            }
         }
     }
 
@@ -79,7 +95,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID) {
     float3 resultRadiance = float3(0.0);
     float outDist = 10000.0;
 
-    if (camera.enableReflections != 0 && maxF > 0.005) {
+    if (maxF > 0.005) {
         if (roughness > ROUGHNESS_CUTOFF) {
             // Surface très mate : pas de rayon spéculaire divergent ;
             // repli modulé par skyVisibility pour ne PAS laisser fuiter le ciel en intérieur fermé !
@@ -151,20 +167,25 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID) {
         }
     }
 
-    // Écriture dans le bloc 2x2 (les pixels de ciel restent à 0)
-    [unroll]
-    for (int dy = 0; dy < 2; ++dy) {
+    if (camera.fullResReflections != 0) {
+        outReflection[samplePixel] = float4(resultRadiance, 1.0);
+        outRayLength[samplePixel] = float4(outDist, 0.0, 0.0, 0.0);
+    } else {
+        // Écriture dans le bloc 2x2 (les pixels de ciel restent à 0)
         [unroll]
-        for (int dx = 0; dx < 2; ++dx) {
-            int2 p = blockOrigin + int2(dx, dy);
-            if (p.x < int(width) && p.y < int(height)) {
-                float d = inDepth.Load(int3(p, 0)).r;
-                if (d < 1.0) {
-                    outReflection[p] = float4(resultRadiance, 1.0);
-                    outRayLength[p] = float4(outDist, 0.0, 0.0, 0.0);
-                } else {
-                    outReflection[p] = float4(0.0, 0.0, 0.0, 1.0);
-                    outRayLength[p] = float4(10000.0, 0.0, 0.0, 0.0);
+        for (int dy = 0; dy < 2; ++dy) {
+            [unroll]
+            for (int dx = 0; dx < 2; ++dx) {
+                int2 p = blockOrigin + int2(dx, dy);
+                if (p.x < int(width) && p.y < int(height)) {
+                    float d = inDepth.Load(int3(p, 0)).r;
+                    if (d < 1.0) {
+                        outReflection[p] = float4(resultRadiance, 1.0);
+                        outRayLength[p] = float4(outDist, 0.0, 0.0, 0.0);
+                    } else {
+                        outReflection[p] = float4(0.0, 0.0, 0.0, 1.0);
+                        outRayLength[p] = float4(10000.0, 0.0, 0.0, 0.0);
+                    }
                 }
             }
         }

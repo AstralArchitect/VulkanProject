@@ -113,7 +113,7 @@ float calculateCloudShadow(float3 P, float3 sunDir, float time) {
 float3 shadow_intensity(float3 P, float3 N, float3 lightDir, float maxDist)
 {
     float3 lightTransmissionColor = float3(1.0);
-    float bias = 0.001; 
+    float bias = 0.005;
     float3 currentOrigin = P + N * bias;
     float3 dir = normalize(lightDir);
 
@@ -122,7 +122,7 @@ float3 shadow_intensity(float3 P, float3 N, float3 lightDir, float maxDist)
         RayDesc shadowRayDesc;
         shadowRayDesc.Origin = currentOrigin;
         shadowRayDesc.Direction = dir;
-        shadowRayDesc.TMin = 0.1;
+        shadowRayDesc.TMin = (depth == 0) ? 0.02 : 0.001;
         shadowRayDesc.TMax = maxDist;
 
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> sq;
@@ -163,25 +163,17 @@ float3 shadow_intensity(float3 P, float3 N, float3 lightDir, float maxDist)
     return 1.0 - lightTransmissionColor;
 }
 
-float3 sampleCone(float3 L, float coneAngle, inout uint seed) {
-    if (coneAngle <= 0.0) {
-        return L;
-    }
-
-    float3 T, B;
-    getTangentSpace(L, T, B);
-
-    float r = sqrt(next_rand(seed));
-    float theta = next_rand(seed) * 2.0 * PI;
-    float sin_angle = r * sin(min(coneAngle, PI * 0.5));
-    float cos_angle = sqrt(max(0.0, 1.0 - sin_angle * sin_angle));
-
-    float3 offset = float3(cos(theta) * sin_angle, sin(theta) * sin_angle, cos_angle);
-    return normalize(orient_to_world(offset, L, T, B));
-}
-
-float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float roughnessFactor, float transmission, float3 emission, inout uint seed, int numShadowSamples = SHADOW_CONE_SAMPLES) {
+float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float roughnessFactor, float transmission, float3 emission, inout uint seed, out float outPrimaryCloudShadow, int numShadowSamples = SHADOW_CONE_SAMPLES) {
     float3 V = normalize(camera.camPos.xyz - P);
+    outPrimaryCloudShadow = 1.0;
+
+    bool hasPrimarySun = (camera.lightCount > 0 && lightsBuffer[0].isSun == 1);
+    if (hasPrimarySun) {
+        float3 sunL = normalize(lightsBuffer[0].posOrDir.xyz);
+        if (dot(N, sunL) > 0.001) {
+            outPrimaryCloudShadow = calculateCloudShadow(P, sunL, camera.time);
+        }
+    }
 
     int topIdx[MAX_ACTIVE_LIGHTS];
     float topScore[MAX_ACTIVE_LIGHTS];
@@ -191,7 +183,8 @@ float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float 
         topScore[k] = -1.0;
         topCloudShadow[k] = 1.0;
     }
-    for (uint i = 0; i < camera.lightCount; ++i) {
+    uint startLightIdx = hasPrimarySun ? 1u : 0u;
+    for (uint i = startLightIdx; i < camera.lightCount; ++i) {
         Light light = lightsBuffer[i];
         float3 L;
         float NdotL;
@@ -329,8 +322,8 @@ FragmentOutput fragMain(VSOutput vertIn) : SV_TARGET {
         if ((push.activeAttributes & 2u) != 0u) {
             float3 metallicRoughnessFactor = globalTextures[push.rmTextureIndex].Sample(vertIn.fragTexCoord).xyz;
 
-            metallicFactor = metallicRoughnessFactor.z;
-            roughnessFactor = metallicRoughnessFactor.y;
+            metallicFactor = push.metallicFactor * metallicRoughnessFactor.z;
+            roughnessFactor = push.roughnessFactor * metallicRoughnessFactor.y;
         } else {
             metallicFactor = push.metallicFactor;
             roughnessFactor = push.roughnessFactor;
@@ -338,18 +331,19 @@ FragmentOutput fragMain(VSOutput vertIn) : SV_TARGET {
 
         float3 N = normalize(vertIn.fragNormal);
 
-        color = float4(pbr(P, N, albedoFactor, metallicFactor, roughnessFactor, push.transmissionFactor, push.emissiveColor.rgb, seed, SHADOW_CONE_SAMPLES), 1.f);
+        float primaryCloudShadow = 1.0;
+        color = float4(pbr(P, N, albedoFactor, metallicFactor, roughnessFactor, push.transmissionFactor, push.emissiveColor.rgb, seed, primaryCloudShadow, SHADOW_CONE_SAMPLES), primaryCloudShadow);
 
         output.directColor = color;
         output.albedoMetallic = float4(albedoFactor, metallicFactor);
         output.normal = float4(N * 0.5 + 0.5, 1.0);
-        output.roughness = float4(roughnessFactor, 0.0, 0.0, 0.0);
+        output.roughness = float4(roughnessFactor, 0.0, 0.0, 1.0);
         output.rayLength = float4(10000.0, 0.0, 0.0, 0.0);
         
     } else if ((push.activeAttributes & 1u) != 0u) {
         color = globalTextures[push.albedoTextureIndex].Sample(vertIn.fragTexCoord);
 
-        output.directColor = color;
+        output.directColor = float4(color.rgb, 1.0);
         output.albedoMetallic = float4(color.rgb, 0.0);
         output.normal = float4(0.5, 1.0, 0.5, 1.0);
         output.roughness = float4(1.0, 0.0, 0.0, 0.0);
@@ -361,11 +355,11 @@ FragmentOutput fragMain(VSOutput vertIn) : SV_TARGET {
         output.roughness = float4(1.0, 0.0, 0.0, 0.0);
         output.rayLength = float4(10000.0, 0.0, 0.0, 0.0);
     }
-    
+
     // Motion vector calculation
-    float4 prevClipPos = mul(camera.prevViewProj, float4(vertIn.prevWorldPos, 1.0));
+    float4 prevClipPos = mul(camera.prevViewProj, float4(P, 1.0));
     float2 prevNDC = prevClipPos.xy / prevClipPos.w;
-    float4 currClipPos = mul(camera.proj, mul(camera.view, float4(P, 1.0)));
+    float4 currClipPos = mul(camera.projNoJitter, mul(camera.view, float4(P, 1.0)));
     float2 currNDC = currClipPos.xy / currClipPos.w;
     
     // Convert NDC to UV (Vulkan: invert Y via -0.5)

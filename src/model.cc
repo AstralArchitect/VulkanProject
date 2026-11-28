@@ -47,7 +47,26 @@ GltfMaterial::GltfMaterial(const tinygltf::Model &root, tinygltf::Material mater
 
         if (extValue.Has("transmissionFactor")) 
         {
-            transmission_factor = extValue.Get("transmissionFactor").Get<double>();
+            const tinygltf::Value& val = extValue.Get("transmissionFactor");
+            if (val.IsNumber())
+            {
+                transmission_factor = val.GetNumberAsDouble();
+            }
+        }
+    }
+
+    ior_factor = 1.5;
+    auto iorExtIt = material.extensions.find("KHR_materials_ior");
+    if (iorExtIt != material.extensions.end())
+    {
+        const tinygltf::Value& extValue = iorExtIt->second;
+        if (extValue.Has("ior"))
+        {
+            const tinygltf::Value& val = extValue.Get("ior");
+            if (val.IsNumber())
+            {
+                ior_factor = std::max(1.0, val.GetNumberAsDouble());
+            }
         }
     }
 
@@ -101,8 +120,10 @@ void GltfMaterial::bind(vk::raii::CommandBuffer &commandBuffer, vk::raii::Pipeli
 
     pushConstants.roughnessFactor = roughness_factor;
     pushConstants.metallicFactor = metallic_factor;
+    pushConstants.transmissionFactor = static_cast<float>(transmission_factor);
 
-    pushConstants.emissiveColor = glm::vec4(getEmissive(), 0.0f);
+    // .rgb = émission HDR, .w = IOR du matériau (1.5 par défaut)
+    pushConstants.emissiveColor = glm::vec4(getEmissive(), static_cast<float>(ior_factor));
 
     pushConstants.activeAttributes = features;
 
@@ -930,7 +951,7 @@ GltfModel::GltfModel(const std::string &path, vk::raii::Device &device, vk::raii
     std::vector<bool> isChild(model.nodes.size(), false);
     for (const auto& node : model.nodes) {
         for (int child : node.children) {
-            if (child >= 0 && child < isChild.size()) {
+            if (child >= 0 && long(child) < long(isChild.size())) {
                 isChild[child] = true;
             }
         }

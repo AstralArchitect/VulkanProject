@@ -1,5 +1,7 @@
 #include "NRD.hlsli"
 
+static const float PI = 3.14159265359;
+
 [vk::binding(0, 0)] Texture2D<float4> inDirectColor;
 [vk::binding(1, 0)] Texture2D<float4> inReflection;
 [vk::binding(2, 0)] Texture2D<float4> inNormal;
@@ -18,16 +20,30 @@ struct CameraUBO {
     float time;
     float4 sunDir;
     float4 sunColor;
-    uint enableReflections;
-    uint enableRtao;
     uint lightCount;
     uint frameCounter;
     float4x4 invViewProj;
+    float4x4 projNoJitter;
+    float4x4 invViewProjNoJitter;
+    float2 jitterOffset;
+    uint fullResReflections;
+    uint _padDlss;
 };
 [vk::binding(8, 0)] ConstantBuffer<CameraUBO> camera;
 
+[vk::binding(9, 0)] Texture2D<float4> inSunShadow;
+
+struct Light {
+    float4 posOrDir;
+    float4 colorAndRadius;
+    uint isSun;
+    float range;
+    float2 _padding;
+};
+[vk::binding(10, 0)] StructuredBuffer<Light> lightsBuffer;
+
 struct PushConstants {
-    uint flags; // bit 0: isMenuOpen, bit 1: enableReflections
+    uint flags; // bit 0: isMenuOpen, bit 2: useRawSunShadow
 };
 [vk::push_constant] PushConstants push;
 
@@ -41,6 +57,31 @@ float3 fresnelSchlickRoughness(float cosTheta, float3 F0, float roughness)
     return F0 + (max(float3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
+float DistributionGGX(float3 N, float3 H, float roughness)
+{
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float NdotH = max(dot(N, H), 0.0);
+    float NdotH2 = NdotH * NdotH;
+    float denom = (NdotH2 * (a2 - 1.0) + 1.0);
+    denom = PI * denom * denom;
+    return a2 / max(denom, 0.0001);
+}
+
+float GeometrySchlickGGX(float NdotV, float roughness)
+{
+    float r = (roughness + 1.0);
+    float k = (r * r) / 8.0;
+    return NdotV / max(NdotV * (1.0 - k) + k, 0.0001);
+}
+
+float GeometrySmith(float3 N, float3 V, float3 L, float roughness)
+{
+    float NdotV = max(dot(N, V), 0.0);
+    float NdotL = max(dot(N, L), 0.0);
+    return GeometrySchlickGGX(NdotV, roughness) * GeometrySchlickGGX(NdotL, roughness);
+}
+
 float3 reconstructWorldPos(int2 pixel, float depth, uint2 screenSize)
 {
     float2 uv = (float2(pixel) + 0.5) / float2(screenSize);
@@ -49,15 +90,26 @@ float3 reconstructWorldPos(int2 pixel, float depth, uint2 screenSize)
     return worldPos.xyz / worldPos.w;
 }
 
-float3 computeIndirectDiffuse(int2 pixel, float depth, float3 N, float roughness, uint2 screenSize)
+void computeDeferredLighting(
+    int2 pixel,
+    float depth,
+    float3 N,
+    float roughness,
+    float isPbr,
+    float cloudShadow,
+    uint2 screenSize,
+    bool useRawSunShadow,
+    out float3 outSunDirect,
+    out float3 outIndirectDiffuse)
 {
-    if (depth >= 1.0 || camera.enableRtao == 0)
+    outSunDirect = float3(0.0);
+    outIndirectDiffuse = float3(0.0);
+
+    if (depth >= 1.0 || isPbr < 0.5)
     {
-        return float3(0.0);
+        return;
     }
 
-    float4 packedGI = inDiffuseGI.Load(int3(pixel, 0));
-    float3 giRadiance = REBLUR_BackEnd_UnpackRadianceAndNormHitDist(packedGI).rgb;
     float4 albedoMetallic = inAlbedoMetallic.Load(int3(pixel, 0));
     float3 albedo = albedoMetallic.rgb;
     float metallic = albedoMetallic.a;
@@ -65,9 +117,41 @@ float3 computeIndirectDiffuse(int2 pixel, float depth, float3 N, float roughness
     float3 P = reconstructWorldPos(pixel, depth, screenSize);
     float3 V = normalize(camera.camPos.xyz - P);
     float3 F0 = lerp(float3(0.04), albedo, metallic);
-    float3 F = fresnelSchlickRoughness(max(dot(N, V), 0.0), F0, roughness);
-    float3 kD = (1.0 - F) * (1.0 - metallic);
-    return kD * albedo * giRadiance;
+
+    // 1. Éclairage direct Soleil / Lune modulé par l'ombre débruitée NRD SIGMA
+    if (camera.lightCount > 0 && lightsBuffer[0].isSun == 1)
+    {
+        Light light = lightsBuffer[0];
+        float3 L = normalize(light.posOrDir.xyz);
+        float NdotL = max(dot(N, L), 0.0);
+        if (NdotL > 0.0 && max(albedo.r, max(albedo.g, albedo.b)) * cloudShadow > 0.000001)
+        {
+            float4 rawShadow = inSunShadow.Load(int3(pixel, 0));
+            float3 sunVisibility = useRawSunShadow
+                ? rawShadow.yzw
+                : SIGMA_BackEnd_UnpackShadow(rawShadow).yzw;
+
+            float3 radiance = light.colorAndRadius.rgb * sunVisibility * cloudShadow;
+            float3 H = normalize(V + L);
+            float3 F = fresnelSchlickRoughness(max(dot(H, V), 0.0), F0, roughness);
+            float NDF = DistributionGGX(N, H, roughness);
+            float G = GeometrySmith(N, V, L, roughness);
+
+            float3 specular = (NDF * G * F) / max(4.0 * max(dot(N, V), 0.0) * NdotL, 0.001);
+            float3 kD = (float3(1.0) - F) * (1.0 - metallic);
+
+            outSunDirect = ((kD * albedo / PI) * NdotL + specular * NdotL) * radiance;
+        }
+    }
+
+    // 2. GI diffuse débruitée NRD REBLUR
+    {
+        float4 packedGI = inDiffuseGI.Load(int3(pixel, 0));
+        float3 giRadiance = REBLUR_BackEnd_UnpackRadianceAndNormHitDist(packedGI).rgb;
+        float3 F_amb = fresnelSchlickRoughness(max(dot(N, V), 0.0), F0, roughness);
+        float3 kD_amb = (float3(1.0) - F_amb) * (1.0 - metallic);
+        outIndirectDiffuse = kD_amb * albedo * giRadiance;
+    }
 }
 
 [shader("compute")]
@@ -80,118 +164,31 @@ void main(uint3 threadId : SV_DispatchThreadID)
     outFinalImage.GetDimensions(width, height);
     if (int(texCoords.x) >= int(width) || int(texCoords.y) >= int(height)) return;
 
-    bool enableReflections = (push.flags & 2u) != 0u;
-    bool isMenuOpen = (push.flags & 1u) != 0u;
-    float3 color = float3(0.0);
+    bool useRawSunShadow = (push.flags & 4u) != 0u;
+    uint2 screenSize = uint2(width, height);
 
-    // Si le menu ImGui est ouvert (TAB), appliquer un effet de flou cinématographique + assombrissement de l'arrière-plan
-    if (isMenuOpen)
+    float4 directColor = inDirectColor.Load(int3(texCoords, 0));
+    float4 roughData = inRoughness.Load(int3(texCoords, 0));
+    float roughness = roughData.r;
+    float isPbr = roughData.a;
+    float centerDepth = inDepth.Load(int3(texCoords, 0)).r;
+    float3 centerNormal = _NRD_SafeNormalize(inNormal.Load(int3(texCoords, 0)).rgb * 2.0 - 1.0);
+
+    float3 sunDirect = float3(0.0);
+    float3 indirectDiffuse = float3(0.0);
+    computeDeferredLighting(
+        texCoords, centerDepth, centerNormal, roughness, isPbr, directColor.a,
+        screenSize, useRawSunShadow, sunDirect, indirectDiffuse);
+
+    float3 finalReflection = float3(0.0);
+
+    if (centerDepth < 1.0)
     {
-        float3 blurredBg = float3(0.0);
-        float totalBlurWeight = 0.0;
-        int blurRadius = 8;
-        uint2 screenSize = uint2(width, height);
-        for (int dy = -blurRadius; dy <= blurRadius; dy += 2)
-        {
-            int y = clamp(texCoords.y + dy, 0, int(height) - 1);
-            for (int dx = -blurRadius; dx <= blurRadius; dx += 2)
-            {
-                int x = clamp(texCoords.x + dx, 0, int(width) - 1);
-                float distSq = float(dx * dx + dy * dy);
-                float w = exp(-distSq / 32.0);
-
-                int2 samplePixel = int2(x, y);
-                float3 dCol = inDirectColor.Load(int3(samplePixel, 0)).rgb;
-                float3 rCol = enableReflections ? inReflection.Load(int3(samplePixel, 0)).rgb : float3(0.0);
-                float sDepth = inDepth.Load(int3(samplePixel, 0)).r;
-                float3 giCol = float3(0.0);
-                if (sDepth < 1.0)
-                {
-                    float3 sNorm = _NRD_SafeNormalize(inNormal.Load(int3(samplePixel, 0)).rgb * 2.0 - 1.0);
-                    float sRough = inRoughness.Load(int3(samplePixel, 0)).r;
-                    giCol = computeIndirectDiffuse(samplePixel, sDepth, sNorm, sRough, screenSize);
-                }
-
-                blurredBg += (dCol + giCol + rCol) * w;
-                totalBlurWeight += w;
-            }
-        }
-        if (totalBlurWeight > 0.0)
-        {
-            color = (blurredBg / totalBlurWeight) * 0.45;
-        }
-    }
-    else
-    {
-        float4 directColor = inDirectColor.Load(int3(texCoords, 0));
-        float roughness = inRoughness.Load(int3(texCoords, 0)).r;
-        float centerDepth = inDepth.Load(int3(texCoords, 0)).r;
-        float3 centerNormal = _NRD_SafeNormalize(inNormal.Load(int3(texCoords, 0)).rgb * 2.0 - 1.0);
-
-        float3 indirectDiffuse = computeIndirectDiffuse(texCoords, centerDepth, centerNormal, roughness, uint2(width, height));
-        float3 finalReflection = float3(0.0);
-
-        if (enableReflections)
-        {
-            float4 reflection = inReflection.Load(int3(texCoords, 0));
-            finalReflection = reflection.rgb;
-
-            // Flou bilatéral léger 5x5 max (au lieu de 17x17) pour lisser les zones rugueuses sans plomber la 4K
-            if (roughness > 0.05 && centerDepth < 1.0)
-            {
-                int intRadius = (roughness > 0.25) ? 2 : 1;
-                float sigma = max(0.75, float(intRadius) * 0.75);
-                float twoSigmaSq = 2.0 * sigma * sigma;
-
-                float3 blurredReflection = float3(0.0);
-                float totalWeight = 0.0;
-
-                for (int dy = -intRadius; dy <= intRadius; ++dy)
-                {
-                    int y = clamp(texCoords.y + dy, 0, int(height) - 1);
-
-                    for (int dx = -intRadius; dx <= intRadius; ++dx)
-                    {
-                        int x = clamp(texCoords.x + dx, 0, int(width) - 1);
-
-                        float distSq = float(dx * dx + dy * dy);
-                        float spatialWeight = exp(-distSq / twoSigmaSq);
-
-                        float3 sampleRefl = inReflection.Load(int3(x, y, 0)).rgb;
-                        float3 sampleNorm = inNormal.Load(int3(x, y, 0)).rgb * 2.0 - 1.0;
-                        float sampleDepth = inDepth.Load(int3(x, y, 0)).r;
-
-                        float normalPower = lerp(6.0, 0.5, roughness);
-                        float normalWeight = pow(max(0.0, dot(centerNormal, sampleNorm)), normalPower);
-
-                        float depthDiff = abs(centerDepth - sampleDepth);
-                        float depthFactor = lerp(80.0, 10.0, roughness);
-                        float depthWeight = exp(-depthDiff * depthFactor);
-
-                        float w = spatialWeight * normalWeight * depthWeight;
-
-                        blurredReflection += sampleRefl * w;
-                        totalWeight += w;
-                    }
-                }
-
-                if (totalWeight > 0.0)
-                {
-                    blurredReflection /= totalWeight;
-                }
-
-                float blendFactor = saturate(roughness / 0.6);
-                finalReflection = lerp(reflection.rgb, blurredReflection, blendFactor);
-            }
-        }
-
-        // Composition finale
-        color = directColor.rgb + indirectDiffuse + finalReflection;
+        finalReflection = inReflection.Load(int3(texCoords, 0)).rgb;
     }
 
-    // Tonemapping de base (Reinhard) + Gamma correction
-    color = color / (color + float3(1.0));
-    color = pow(color, float3(1.0 / 2.2));
+    // Composition HDR linéaire des opaques (le tonemapping et le flou menu sont faits dans tonemap.slang)
+    float3 color = directColor.rgb + sunDirect + indirectDiffuse + finalReflection;
 
     outFinalImage[texCoords] = float4(color, 1.0);
 }

@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "ffx-mgr.hh"
+#include "nrd_mgr.hpp"
 #include "reconstruction_backend.hh"
 
 class ModularDenoiserBackend final : public IReconstructionBackend {
@@ -48,6 +49,15 @@ private:
 
     std::unique_ptr<FFXMgr> ffxMgr;
     int ffxMaxSamples = 16;
+    float ffxTemporalStability = 1.0f;
+
+    std::unique_ptr<NRDMgr> nrdMgr;
+    nrd::ReblurSettings nrdReblurSettings{};
+    nrd::SigmaSettings nrdSigmaSettings{};
+    float nrdSplitScreen = 0.0f;
+    bool showRawGI = false;
+    bool showRawShadow = false;
+    bool prevHasPrimaryLight = false;
 
     vk::raii::DescriptorPool compositionDescriptorPool = nullptr;
     vk::raii::DescriptorSetLayout compositionDescriptorSetLayout = nullptr;

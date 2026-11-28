@@ -90,7 +90,7 @@ min16float FFX_DNSR_Reflections_GetEdgeStoppingNormalWeight(min16float3 normal_p
 }
 
 min16float FFX_DNSR_Reflections_GetEdgeStoppingDepthWeight(float center_depth, float neighbor_depth) {
-    return exp(-abs(center_depth - neighbor_depth) * center_depth * FFX_DNSR_REFLECTIONS_PREFILTER_DEPTH_SIGMA);
+    return exp(-abs(center_depth - neighbor_depth) / max(center_depth, 1.0e-4) * FFX_DNSR_REFLECTIONS_PREFILTER_DEPTH_SIGMA);
 }
 
 min16float FFX_DNSR_Reflections_GetRadianceWeight(min16float3 center_radiance, min16float3 neighbor_radiance, min16float variance) {

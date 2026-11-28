@@ -156,7 +156,8 @@ namespace VulkanUtils {
         vk::Image const &image,
         vk::Format format,
         vk::ImageAspectFlags aspectFlags,
-        uint32_t mipLevels = 1)
+        uint32_t mipLevels = 1,
+        uint32_t baseMipLevel = 0)
     {
         vk::ImageViewCreateInfo viewInfo{
             .image = image,
@@ -164,7 +165,7 @@ namespace VulkanUtils {
             .format = format,
             .subresourceRange = {
                 .aspectMask = aspectFlags,
-                .baseMipLevel = 0,
+                .baseMipLevel = baseMipLevel,
                 .levelCount = mipLevels,
                 .baseArrayLayer = 0,
                 .layerCount = 1

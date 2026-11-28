@@ -25,6 +25,33 @@ void TextureManager::createTextureSampler()
     textureSampler = vk::raii::Sampler(*device, samplerInfo);
 }
 
+void TextureManager::setMipLodBias(float bias)
+{
+    if (!device || !physicalDevice) return;
+    vk::PhysicalDeviceProperties properties = physicalDevice->getProperties();
+    vk::SamplerCreateInfo samplerInfo{
+        .magFilter = vk::Filter::eLinear,
+        .minFilter = vk::Filter::eLinear,
+        .mipmapMode = vk::SamplerMipmapMode::eLinear,
+        .addressModeU = vk::SamplerAddressMode::eRepeat,
+        .addressModeV = vk::SamplerAddressMode::eRepeat,
+        .addressModeW = vk::SamplerAddressMode::eRepeat,
+        .mipLodBias = bias,
+        .anisotropyEnable = vk::True,
+        .maxAnisotropy = properties.limits.maxSamplerAnisotropy,
+        .compareEnable = vk::False,
+        .compareOp = vk::CompareOp::eAlways,
+        .minLod = 0.0f,
+        .maxLod = vk::LodClampNone};
+
+    textureSampler = vk::raii::Sampler(*device, samplerInfo);
+    if (*descriptorSet) {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(textures.size()); ++i) {
+            updateDescriptorSet(i);
+        }
+    }
+}
+
 void TextureManager::createDescriptorSetLayout()
 {
     vk::DescriptorSetLayoutBinding samplerLayoutBinding{.binding = 1,
