@@ -299,7 +299,7 @@ namespace VulkanUtils {
 
         uint32_t width = 0;
         uint32_t height = 0;
-        uint32_t mipLevels = 6;
+        uint32_t mipLevels = 2;
         glm::vec3 sunDir = glm::vec3(0.0f, 0.5f, 1.0f);
 
         void create(

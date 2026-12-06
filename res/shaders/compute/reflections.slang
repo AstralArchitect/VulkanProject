@@ -134,17 +134,24 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID) {
                     float3 hitPos = ray.Origin + outDist * ray.Direction;
 
                     InstanceData inst = instanceDataBuffer[instanceID];
+                    float2 uv = ((inst.activeAttributes & (1u | 8u)) != 0u)
+                        ? intersection_uv(instanceID, primIndex, bary)
+                        : float2(0.0);
                     float3 hitAlbedo;
                     if ((inst.activeAttributes & 1u) != 0u) {
-                        float2 uv = intersection_uv(instanceID, primIndex, bary);
                         hitAlbedo = globalTextures[inst.materialID].SampleLevel(uv, 0).rgb;
                     } else {
                         hitAlbedo = inst.baseColor.rgb;
                     }
 
                     if ((inst.activeAttributes & 4u) != 0u) {
-                        float3 hitN = intersection_normal(instanceID, primIndex, bary);
-                        sampleColor = shadeReflectionHit(hitPos, hitN, hitAlbedo, inst.metallic, inst.emissiveColor.rgb);
+                        float3 hitNg;
+                        float3 hitN = intersection_shading_normal(instanceID, primIndex, bary, rq.CommittedObjectToWorld3x4(), uv, 1.0, hitNg);
+                        if (dot(hitNg, ray.Direction) > 0.0) {
+                            hitNg = -hitNg;
+                            hitN = -hitN;
+                        }
+                        sampleColor = shadeReflectionHit(hitPos, hitN, hitNg, hitAlbedo, inst.metallic, inst.emissiveColor.rgb);
                     } else {
                         sampleColor = hitAlbedo + inst.emissiveColor.rgb;
                     }

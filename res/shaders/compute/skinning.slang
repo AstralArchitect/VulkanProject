@@ -6,6 +6,7 @@ struct InputVertex {
     float4 uv;       // uv.xy, padding
     uint4 joints;
     float4 weights;
+    float4 tangent;  // tangent.xyz, bitangent handedness w
 };
 
 struct OutputVertex {
@@ -14,6 +15,7 @@ struct OutputVertex {
     float4 uv;
     uint4 joints;
     float4 weights;
+    float4 tangent;
 };
 
 [[vk::binding(0, 0)]] StructuredBuffer<InputVertex>    input_vertices;
@@ -69,13 +71,23 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     // but standard LBS often just uses the same matrix (which works for rigid transforms).
     float4 local_normal = float4(v.normal.xyz, 0.0f);
     float4 skinned_normal = mul(skin_matrix, local_normal);
+    float nLenSq = dot(skinned_normal.xyz, skinned_normal.xyz);
+
+    float4 local_tangent = float4(v.tangent.xyz, 0.0f);
+    float4 skinned_tangent = mul(skin_matrix, local_tangent);
+    float tLenSq = dot(skinned_tangent.xyz, skinned_tangent.xyz);
 
     OutputVertex out_v;
     out_v.pos = float4(skinned_pos.xyz, v.pos.w);
-    out_v.normal = float4(normalize(skinned_normal.xyz), v.normal.w);
+    out_v.normal = (nLenSq > 1e-10f)
+        ? float4(skinned_normal.xyz * rsqrt(nLenSq), v.normal.w)
+        : float4(0.0f, 1.0f, 0.0f, v.normal.w);
     out_v.uv = v.uv;
     out_v.joints = v.joints;
     out_v.weights = v.weights;
+    out_v.tangent = (tLenSq > 1e-10f)
+        ? float4(skinned_tangent.xyz * rsqrt(tLenSq), v.tangent.w)
+        : float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     output_vertices[vertex_id] = out_v;
 }

@@ -123,7 +123,7 @@ void TextureManager::cleanup() {
 }
 
 uint32_t TextureManager::loadTexture(const tinygltf::Model& model, int textureIndex, const std::string& modelPath, bool isSRGB) {
-    auto cacheKey = std::make_pair(modelPath, textureIndex);
+    auto cacheKey = std::make_tuple(modelPath, textureIndex, isSRGB);
     auto it = gltfTextureCache.find(cacheKey);
     if (it != gltfTextureCache.end()) {
         return it->second;

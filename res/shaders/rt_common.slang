@@ -41,6 +41,10 @@ struct InstanceData {
     uint vertexStrideWords;
     uint uvOffsetWords;
     uint normalOffsetWords;
+    uint normalTextureIndex;
+    float normalScale;
+    uint tangentOffsetWords;
+    uint _padding;
 };
 
 // Set 0 : Ressources globales scène
@@ -150,6 +154,74 @@ float3 intersection_normal(uint instanceID, uint primIndex, float2 barycentric) 
     return normalize(n0 * bary.x + n1 * bary.y + n2 * bary.z);
 }
 
+float3x3 computeNormalMatrix(float3x3 model3x3, out float det) {
+    float3x3 normalMat = float3x3(
+        cross(model3x3[1], model3x3[2]),
+        cross(model3x3[2], model3x3[0]),
+        cross(model3x3[0], model3x3[1])
+    );
+    det = dot(model3x3[0], normalMat[0]);
+    return normalMat;
+}
+
+float4 intersection_tangent(uint instanceID, uint primIndex, float2 barycentric) {
+    InstanceData inst = instanceDataBuffer[instanceID];
+    uint i0 = inst.indexBuffer[primIndex * 3 + 0];
+    uint i1 = inst.indexBuffer[primIndex * 3 + 1];
+    uint i2 = inst.indexBuffer[primIndex * 3 + 2];
+
+    uint base0 = i0 * inst.vertexStrideWords + inst.tangentOffsetWords;
+    uint base1 = i1 * inst.vertexStrideWords + inst.tangentOffsetWords;
+    uint base2 = i2 * inst.vertexStrideWords + inst.tangentOffsetWords;
+
+    float4 t0 = float4(inst.vertexBuffer[base0], inst.vertexBuffer[base0 + 1], inst.vertexBuffer[base0 + 2], inst.vertexBuffer[base0 + 3]);
+    float4 t1 = float4(inst.vertexBuffer[base1], inst.vertexBuffer[base1 + 1], inst.vertexBuffer[base1 + 2], inst.vertexBuffer[base1 + 3]);
+    float4 t2 = float4(inst.vertexBuffer[base2], inst.vertexBuffer[base2 + 1], inst.vertexBuffer[base2 + 2], inst.vertexBuffer[base2 + 3]);
+
+    float3 bary = float3(1.0 - barycentric.x - barycentric.y, barycentric.x, barycentric.y);
+    float3 tXYZ = t0.xyz * bary.x + t1.xyz * bary.y + t2.xyz * bary.z;
+    return float4(tXYZ, t0.w);
+}
+
+float3 intersection_shading_normal(uint instanceID, uint primIndex, float2 barycentric, float3x4 objectToWorld, float2 uv, float mipLevel, out float3 outNg) {
+    InstanceData inst = instanceDataBuffer[instanceID];
+    float3 nObj = intersection_normal(instanceID, primIndex, barycentric);
+
+    float3x3 model3x3 = float3x3(objectToWorld[0].xyz, objectToWorld[1].xyz, objectToWorld[2].xyz);
+    float det;
+    float3x3 normalMat = computeNormalMatrix(model3x3, det);
+    float3 nWorld = mul(normalMat, nObj);
+    if (det < 0.0) {
+        nWorld = -nWorld;
+    }
+    outNg = (dot(nWorld, nWorld) > 1e-10) ? normalize(nWorld) : float3(0.0, 1.0, 0.0);
+
+    if ((inst.activeAttributes & 8u) != 0u) {
+        float4 tObj = intersection_tangent(instanceID, primIndex, barycentric);
+        if (dot(tObj.xyz, tObj.xyz) > 0.01 && abs(tObj.w) > 0.5) {
+            float3 tWorld = mul(model3x3, tObj.xyz);
+            float3 tOrtho = tWorld - dot(tWorld, outNg) * outNg;
+            if (dot(tOrtho, tOrtho) > 1e-8) {
+                float3 T = normalize(tOrtho);
+                float tangentSign = (det < 0.0) ? -tObj.w : tObj.w;
+                float3 B = cross(outNg, T) * tangentSign;
+
+                float3 mapN = globalTextures[inst.normalTextureIndex].SampleLevel(uv, mipLevel).xyz * 2.0 - 1.0;
+                mapN.xy *= inst.normalScale;
+                float mLenSq = dot(mapN, mapN);
+                mapN = (mLenSq > 1e-10) ? (mapN * rsqrt(mLenSq)) : float3(0.0, 0.0, 1.0);
+
+                float3 mappedN = T * mapN.x + B * mapN.y + outNg * mapN.z;
+                if (dot(mappedN, mappedN) > 1e-10) {
+                    return normalize(mappedN);
+                }
+            }
+        }
+    }
+
+    return outNg;
+}
+
 float traceSimpleShadow(float3 P, float3 N, float3 L, float maxDist) {
     if (dot(N, L) <= 0.001 || maxDist <= 0.1) return 1.0;
 
@@ -187,7 +259,7 @@ float3 sampleCosineHemisphere(float2 u) {
     return float3(x, y, z);
 }
 
-float3 shadeReflectionHit(float3 P, float3 N, float3 albedo, float metallic, float3 emissive) {
+float3 shadeReflectionHit(float3 P, float3 N, float3 Ng, float3 albedo, float metallic, float3 emissive) {
     int bestIdx = -1;
     float bestScore = 0.0;
     float3 bestL = float3(0.0, 1.0, 0.0);
@@ -230,7 +302,7 @@ float3 shadeReflectionHit(float3 P, float3 N, float3 albedo, float metallic, flo
     float3 direct = float3(0.0);
     if (bestIdx != -1) {
         Light light = lightsBuffer[bestIdx];
-        float occluded = traceSimpleShadow(P, N, bestL, bestMaxDist);
+        float occluded = traceSimpleShadow(P, Ng, bestL, bestMaxDist);
         float NdotL = max(dot(N, bestL), 0.0);
         float3 kD = (1.0 - metallic) * (albedo / PI);
         direct = kD * light.colorAndRadius.rgb * bestAtten * NdotL * (1.0 - occluded);

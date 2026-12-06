@@ -5,6 +5,7 @@ struct VSInput {
     [[vk::location(0)]] float3 inPos;
     [[vk::location(1)]] float3 inNormal;
     [[vk::location(2)]] float2 inTexCoord;
+    [[vk::location(5)]] float4 inTangent;
 };
 
 struct VSOutput {
@@ -13,6 +14,7 @@ struct VSOutput {
     float3 prevWorldPos;
     float3 fragNormal;
     float2 fragTexCoord;
+    float4 fragTangent;
 };
 
 struct ModelPushConstants {
@@ -20,6 +22,8 @@ struct ModelPushConstants {
     float4x4 prevModel;
     uint albedoTextureIndex;
     uint rmTextureIndex;
+    uint normalTextureIndex;
+    float normalScale;
     float4 baseColor;
     float4 emissiveColor;
     float metallicFactor;
@@ -40,7 +44,24 @@ VSOutput vertMain(VSInput input) {
 
     output.fragPos = worldPos.xyz;
     output.prevWorldPos = mul(push.prevModel, float4(input.inPos, 1.0)).xyz;
-    output.fragNormal = normalize(mul((float3x3)push.model, input.inNormal));
+
+    float3x3 model3x3 = (float3x3)push.model;
+    float det;
+    float3x3 normalMat = computeNormalMatrix(model3x3, det);
+    float3 transformedN = mul(normalMat, input.inNormal);
+    if (det < 0.0) {
+        transformedN = -transformedN;
+    }
+    output.fragNormal = (dot(transformedN, transformedN) > 1e-10)
+        ? normalize(transformedN)
+        : float3(0.0, 1.0, 0.0);
+
+    float3 transformedT = mul(model3x3, input.inTangent.xyz);
+    float tangentSign = (det < 0.0) ? -input.inTangent.w : input.inTangent.w;
+    output.fragTangent = (dot(transformedT, transformedT) > 1e-10 && abs(input.inTangent.w) > 0.5)
+        ? float4(normalize(transformedT), tangentSign)
+        : float4(0.0, 0.0, 0.0, 0.0);
+
     output.fragTexCoord = input.inTexCoord;
     
     return output;
@@ -163,7 +184,50 @@ float3 shadow_intensity(float3 P, float3 N, float3 lightDir, float maxDist)
     return 1.0 - lightTransmissionColor;
 }
 
-float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float roughnessFactor, float transmission, float3 emission, inout uint seed, out float outPrimaryCloudShadow, int numShadowSamples = SHADOW_CONE_SAMPLES) {
+float3 applyNormalMap(float3 Ng, float4 fragTangent, float3 worldPos, float2 uv, uint normalTexIdx, float normalScale) {
+    float3 dp1 = ddx(worldPos);
+    float3 dp2 = ddy(worldPos);
+    float2 duv1 = ddx(uv);
+    float2 duv2 = ddy(uv);
+
+    float3 mapN = globalTextures[normalTexIdx].Sample(uv).xyz * 2.0 - 1.0;
+    mapN.xy *= normalScale;
+    float mLenSq = dot(mapN, mapN);
+    mapN = (mLenSq > 1e-10) ? (mapN * rsqrt(mLenSq)) : float3(0.0, 0.0, 1.0);
+
+    if (dot(fragTangent.xyz, fragTangent.xyz) > 0.25 && abs(fragTangent.w) > 0.5) {
+        float3 tOrtho = fragTangent.xyz - dot(fragTangent.xyz, Ng) * Ng;
+        if (dot(tOrtho, tOrtho) > 1e-8) {
+            float3 T = normalize(tOrtho);
+            float3 B = cross(Ng, T) * fragTangent.w;
+            float3 mappedN = T * mapN.x + B * mapN.y + Ng * mapN.z;
+            if (dot(mappedN, mappedN) > 1e-10) {
+                return normalize(mappedN);
+            }
+        }
+    }
+
+    float det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (abs(det) > 1e-8) {
+        float invDet = 1.0 / det;
+        float3 rawT = (dp1 * duv2.y - dp2 * duv1.y) * invDet;
+        float3 rawB = (dp1 * duv2.x - dp2 * duv1.x) * invDet;
+        float3 tOrtho = rawT - dot(rawT, Ng) * Ng;
+        if (dot(tOrtho, tOrtho) > 1e-8) {
+            float3 T = normalize(tOrtho);
+            float signB = (dot(cross(Ng, T), rawB) < 0.0) ? -1.0 : 1.0;
+            float3 B = cross(Ng, T) * signB;
+            float3 mappedN = T * mapN.x + B * mapN.y + Ng * mapN.z;
+            if (dot(mappedN, mappedN) > 1e-10) {
+                return normalize(mappedN);
+            }
+        }
+    }
+
+    return Ng;
+}
+
+float3 pbr(float3 P, float3 N, float3 Ng, float3 albedoFactor, float metallicFactor, float roughnessFactor, float transmission, float3 emission, inout uint seed, out float outPrimaryCloudShadow, int numShadowSamples = SHADOW_CONE_SAMPLES) {
     float3 V = normalize(camera.camPos.xyz - P);
     outPrimaryCloudShadow = 1.0;
 
@@ -251,10 +315,10 @@ float3 pbr(float3 P, float3 N, float3 albedoFactor, float metallicFactor, float 
         float3 L_sample = (numShadowSamples >= 1) ? sampleCone(L, coneAngle, seed) : L;
 
         float3 shadowColor = float3(0.0);
-        if (dot(N, L_sample) <= 0.001) {
+        if (dot(N, L_sample) <= 0.001 || dot(Ng, L_sample) <= 0.001) {
             shadowColor = float3(1.0);
         } else if (maxDist > 0.1) {
-            shadowColor = shadow_intensity(P, N, L_sample, maxDist);
+            shadowColor = shadow_intensity(P, Ng, L_sample, maxDist);
         }
 
         float NdotL = max(dot(N, L), 0.0);
@@ -329,10 +393,13 @@ FragmentOutput fragMain(VSOutput vertIn) : SV_TARGET {
             roughnessFactor = push.roughnessFactor;
         }
 
-        float3 N = normalize(vertIn.fragNormal);
+        float3 Ng = normalize(vertIn.fragNormal);
+        float3 N = ((push.activeAttributes & 8u) != 0u)
+            ? applyNormalMap(Ng, vertIn.fragTangent, P, vertIn.fragTexCoord, push.normalTextureIndex, push.normalScale)
+            : Ng;
 
         float primaryCloudShadow = 1.0;
-        color = float4(pbr(P, N, albedoFactor, metallicFactor, roughnessFactor, push.transmissionFactor, push.emissiveColor.rgb, seed, primaryCloudShadow, SHADOW_CONE_SAMPLES), primaryCloudShadow);
+        color = float4(pbr(P, N, Ng, albedoFactor, metallicFactor, roughnessFactor, push.transmissionFactor, push.emissiveColor.rgb, seed, primaryCloudShadow, SHADOW_CONE_SAMPLES), primaryCloudShadow);
 
         output.directColor = color;
         output.albedoMetallic = float4(albedoFactor, metallicFactor);

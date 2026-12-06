@@ -60,7 +60,8 @@ struct ModelPushConstants {
     glm::mat4 prevModel;
     uint32_t albedoTextureIndex;
     uint32_t rmTextureIndex;
-    uint32_t padding[2]; // Align baseColor to 16 bytes
+    uint32_t normalTextureIndex;
+    float normalScale;
     glm::vec4 baseColor;
     glm::vec4 emissiveColor;
     float roughness;
@@ -86,12 +87,16 @@ private:
     double transmission_factor;
     double ior_factor = 1.5;
     double emissive_factor[3];
+    double normal_scale = 1.0;
 
     std::optional<uint32_t> baseColorTextureIndex;
     std::optional<uint32_t> metallicRoughnessTextureIndex;
+    std::optional<uint32_t> normalTextureIndex;
 
 public:
     uint32_t getMaterialIndex() const { return baseColorTextureIndex.value_or(0); }
+    uint32_t getNormalTextureIndex() const { return normalTextureIndex.value_or(0); }
+    float getNormalScale() const { return static_cast<float>(normal_scale); }
     glm::vec4 getBaseColor() const { return glm::vec4(basecolor[0], basecolor[1], basecolor[2], 1.0f); }
     float getMetallic() const { return metallic_factor; }
     float getRoughness() const { return roughness_factor; }
@@ -130,6 +135,14 @@ public:
     uint32_t getNormalOffset() const {
         for (const auto& attr : vertexAttributeDescriptions) {
             if (attr.location == 1) {
+                return attr.offset;
+            }
+        }
+        return 0;
+    }
+    uint32_t getTangentOffset() const {
+        for (const auto& attr : vertexAttributeDescriptions) {
+            if (attr.location == 5) {
                 return attr.offset;
             }
         }

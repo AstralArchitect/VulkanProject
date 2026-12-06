@@ -11,6 +11,8 @@ import vulkan_hpp;
 #include <tiny_gltf.h>
 
 #include <iostream>
+#include <map>
+#include <tuple>
 #include <vector>
 
 class TextureManager {
@@ -49,7 +51,7 @@ class TextureManager {
         // Le set de descripteurs final qui contient le tableau de toutes nos textures
         vk::raii::DescriptorSet descriptorSet = nullptr;
 
-        std::map<std::pair<std::string, int>, uint32_t> gltfTextureCache;
+        std::map<std::tuple<std::string, int, bool>, uint32_t> gltfTextureCache;
         std::vector<Texture> textures;
 
         void createFallbackTexture();

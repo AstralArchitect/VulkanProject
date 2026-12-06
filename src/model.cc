@@ -72,11 +72,14 @@ GltfMaterial::GltfMaterial(const tinygltf::Model &root, tinygltf::Material mater
 
     tinygltf::TextureInfo basecolor_texinfo = material.pbrMetallicRoughness.baseColorTexture;
     tinygltf::TextureInfo metallic_roughness_texinfo = material.pbrMetallicRoughness.metallicRoughnessTexture;
+    tinygltf::NormalTextureInfo normal_texinfo = material.normalTexture;
+    normal_scale = normal_texinfo.scale;
 
     features = 0;
     std::cout << "[DEBUG] GltfMaterial '" << material.name << "' loaded. BaseColorFactor = [" << basecolor[0] << ", " << basecolor[1] << ", " << basecolor[2] << "]\n";
     std::cout << "[DEBUG] Metallic = " << metallic_factor << ", Roughness = " << roughness_factor << "\n";
     std::cout << "[DEBUG] Has RM texture: " << (metallic_roughness_texinfo.index != -1 ? "yes" : "no") << "\n";
+    std::cout << "[DEBUG] Has Normal texture: " << (normal_texinfo.index != -1 ? "yes" : "no") << "\n";
     if (basecolor_texinfo.index >= 0)
     {
         features |= 1; // Set bit 0 for base color texture
@@ -103,6 +106,17 @@ GltfMaterial::GltfMaterial(const tinygltf::Model &root, tinygltf::Material mater
     {
         features |= 4; // Set bit 2 for normals
     }
+
+    if (normal_texinfo.index >= 0)
+    {
+        features |= 8; // Set bit 3 for normal map texture
+        normalTextureIndex = textureManager.loadTexture(root, normal_texinfo.index, modelPath, false);
+        std::cout << "[DEBUG] Normal texture found! Index: " << normal_texinfo.index << ", Global Index: " << normalTextureIndex.value_or(0) << ", Scale: " << normal_scale << "\n";
+    }
+    else
+    {
+        normalTextureIndex = std::nullopt;
+    }
 }
 
 void GltfMaterial::bind(vk::raii::CommandBuffer &commandBuffer, vk::raii::PipelineLayout &pipelineLayout, glm::mat4 modelMatrix, glm::mat4 prevModelMatrix) const
@@ -112,6 +126,8 @@ void GltfMaterial::bind(vk::raii::CommandBuffer &commandBuffer, vk::raii::Pipeli
     pushConstants.modelMatrix = modelMatrix;
     pushConstants.albedoTextureIndex = baseColorTextureIndex.value_or(0xFFFFFFFF);
     pushConstants.rmTextureIndex = metallicRoughnessTextureIndex.value_or(0xFFFFFFFF);
+    pushConstants.normalTextureIndex = normalTextureIndex.value_or(0xFFFFFFFF);
+    pushConstants.normalScale = static_cast<float>(normal_scale);
 
     pushConstants.baseColor.x = basecolor[0];
     pushConstants.baseColor.y = basecolor[1];
@@ -426,7 +442,11 @@ void GltfNode::populateTlasInstances(
                 .activeAttributes = prim.getMaterial().getActiveAttributes(),
                 .vertexStrideWords = prim.getStride() / 4,
                 .uvOffsetWords = prim.getUvOffset() / 4,
-                .normalOffsetWords = prim.getNormalOffset() / 4 
+                .normalOffsetWords = prim.getNormalOffset() / 4,
+                .normalTextureIndex = prim.getMaterial().getNormalTextureIndex(),
+                .normalScale = prim.getMaterial().getNormalScale(),
+                .tangentOffsetWords = prim.getTangentOffset() / 4,
+                ._padding = 0
             };
             instanceData.push_back(data);
         }
@@ -646,6 +666,19 @@ GltfModel::GltfModel(const std::string &path, vk::raii::Device &device, vk::raii
                 normalBuffer = &model.buffers[normalBufferView->buffer];
             }
 
+            // Get tangents if available
+            bool hasTangents = primitive.attributes.find("TANGENT") != primitive.attributes.end();
+            const tinygltf::Accessor *tangentAccessor = nullptr;
+            const tinygltf::BufferView *tangentBufferView = nullptr;
+            const tinygltf::Buffer *tangentBuffer = nullptr;
+
+            if (hasTangents)
+            {
+                tangentAccessor = &model.accessors[primitive.attributes.at("TANGENT")];
+                tangentBufferView = &model.bufferViews[tangentAccessor->bufferView];
+                tangentBuffer = &model.buffers[tangentBufferView->buffer];
+            }
+
             // Get joints if available
             bool hasJoints = primitive.attributes.find("JOINTS_0") != primitive.attributes.end();
             const tinygltf::Accessor *jointAccessor = nullptr;
@@ -677,6 +710,11 @@ GltfModel::GltfModel(const std::string &path, vk::raii::Device &device, vk::raii
             if (hasNormals)
             {
                 normalStride = normalAccessor->ByteStride(*normalBufferView) ? normalAccessor->ByteStride(*normalBufferView) : sizeof(float) * 3;
+            }
+            size_t tangentStride = 0;
+            if (hasTangents)
+            {
+                tangentStride = tangentAccessor->ByteStride(*tangentBufferView) ? tangentAccessor->ByteStride(*tangentBufferView) : sizeof(float) * 4;
             }
             size_t texStride = 0;
             if (hasTexCoords)
@@ -721,6 +759,11 @@ GltfModel::GltfModel(const std::string &path, vk::raii::Device &device, vk::raii
                                   .binding = 0,
                                   .format = vk::Format::eR32G32B32A32Sfloat,
                                   .offset = static_cast<uint32_t>(offsetof(Vertex, weights))});
+
+            attributes.push_back({.location = 5,
+                                  .binding = 0,
+                                  .format = vk::Format::eR32G32B32A32Sfloat,
+                                  .offset = static_cast<uint32_t>(offsetof(Vertex, tangent))});
 
             vk::VertexInputBindingDescription2EXT binding = {
                 .binding = 0,
@@ -822,6 +865,25 @@ GltfModel::GltfModel(const std::string &path, vk::raii::Device &device, vk::raii
                     vertex.weights = glm::vec4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
 
+                if (hasTangents)
+                {
+                    const unsigned char *tanPtr = &tangentBuffer->data[tangentBufferView->byteOffset + tangentAccessor->byteOffset + i * tangentStride];
+                    if (tangentAccessor->componentType == TINYGLTF_COMPONENT_TYPE_FLOAT) {
+                        const float *tan = reinterpret_cast<const float *>(tanPtr);
+                        vertex.tangent = glm::vec4(tan[0], tan[1], tan[2], tan[3]);
+                    } else if (tangentAccessor->componentType == TINYGLTF_COMPONENT_TYPE_SHORT) {
+                        const int16_t *tan = reinterpret_cast<const int16_t *>(tanPtr);
+                        vertex.tangent = glm::vec4(tan[0] / 32767.0f, tan[1] / 32767.0f, tan[2] / 32767.0f, tan[3] / 32767.0f);
+                    } else if (tangentAccessor->componentType == TINYGLTF_COMPONENT_TYPE_BYTE) {
+                        const int8_t *tan = reinterpret_cast<const int8_t *>(tanPtr);
+                        vertex.tangent = glm::vec4(tan[0] / 127.0f, tan[1] / 127.0f, tan[2] / 127.0f, tan[3] / 127.0f);
+                    } else {
+                        vertex.tangent = glm::vec4(0.0f);
+                    }
+                } else {
+                    vertex.tangent = glm::vec4(0.0f);
+                }
+
                 unsigned char *vBytes = reinterpret_cast<unsigned char *>(&vertex);
                 globalVertexData.insert(globalVertexData.end(), vBytes, vBytes + sizeof(Vertex));
             }
@@ -895,6 +957,64 @@ GltfModel::GltfModel(const std::string &path, vk::raii::Device &device, vk::raii
                 indices.reserve(indices.size() + indexCount);
                 for (size_t i = 0; i < indexCount; i++) {
                     indices.push_back(static_cast<uint32_t>(i));
+                }
+            }
+
+            // Generate smooth per-vertex tangents on CPU when glTF doesn't export TANGENT
+            if (!hasTangents && hasNormals && hasTexCoords &&
+                (primitive.mode == TINYGLTF_MODE_TRIANGLES || primitive.mode == -1) &&
+                indexCount >= 3 && posAccessor.count > 0)
+            {
+                std::vector<glm::vec3> tanAccum(posAccessor.count, glm::vec3(0.0f));
+                std::vector<glm::vec3> bitanAccum(posAccessor.count, glm::vec3(0.0f));
+                Vertex* primVerts = reinterpret_cast<Vertex*>(globalVertexData.data() + byteOffset);
+
+                for (size_t t = 0; t + 2 < indexCount; t += 3) {
+                    uint32_t i0 = indices[firstIndex + t + 0];
+                    uint32_t i1 = indices[firstIndex + t + 1];
+                    uint32_t i2 = indices[firstIndex + t + 2];
+                    if (i0 >= posAccessor.count || i1 >= posAccessor.count || i2 >= posAccessor.count) {
+                        continue;
+                    }
+
+                    const glm::vec3 p0 = glm::vec3(primVerts[i0].pos);
+                    const glm::vec3 p1 = glm::vec3(primVerts[i1].pos);
+                    const glm::vec3 p2 = glm::vec3(primVerts[i2].pos);
+                    const glm::vec2 uv0 = glm::vec2(primVerts[i0].uv);
+                    const glm::vec2 uv1 = glm::vec2(primVerts[i1].uv);
+                    const glm::vec2 uv2 = glm::vec2(primVerts[i2].uv);
+
+                    const glm::vec3 e1 = p1 - p0;
+                    const glm::vec3 e2 = p2 - p0;
+                    const glm::vec2 dUV1 = uv1 - uv0;
+                    const glm::vec2 dUV2 = uv2 - uv0;
+
+                    const float det = dUV1.x * dUV2.y - dUV1.y * dUV2.x;
+                    if (std::abs(det) > 1e-8f) {
+                        const float invDet = 1.0f / det;
+                        const glm::vec3 tVec = (e1 * dUV2.y - e2 * dUV1.y) * invDet;
+                        const glm::vec3 bVec = (e1 * dUV2.x - e2 * dUV1.x) * invDet;
+                        tanAccum[i0] += tVec;
+                        tanAccum[i1] += tVec;
+                        tanAccum[i2] += tVec;
+                        bitanAccum[i0] += bVec;
+                        bitanAccum[i1] += bVec;
+                        bitanAccum[i2] += bVec;
+                    }
+                }
+
+                for (size_t i = 0; i < posAccessor.count; ++i) {
+                    const glm::vec3 rawN = glm::vec3(primVerts[i].normal);
+                    if (glm::dot(rawN, rawN) <= 1e-10f) {
+                        continue;
+                    }
+                    const glm::vec3 n = glm::normalize(rawN);
+                    const glm::vec3 t = tanAccum[i] - n * glm::dot(n, tanAccum[i]);
+                    if (glm::dot(t, t) > 1e-10f) {
+                        const glm::vec3 tNorm = glm::normalize(t);
+                        const float w = (glm::dot(glm::cross(n, tNorm), bitanAccum[i]) < 0.0f) ? -1.0f : 1.0f;
+                        primVerts[i].tangent = glm::vec4(tNorm, w);
+                    }
                 }
             }
 

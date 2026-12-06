@@ -22,19 +22,23 @@ float3 calculate_gi(float3 P, float3 N, inout uint seed, out float hitDist) {
     float3 localDir = sampleCosineHemisphere(u);
     float3 dir = normalize(orient_to_world(localDir, N, T, B));
 
+    float distToCam = length(camera.camPos.xyz - P);
+    float bias = clamp(distToCam * 0.0001, 0.002, 0.02);
+
     RayDesc ray;
-    ray.Origin = P + N * 0.05;
+    ray.Origin = P + N * bias;
     ray.Direction = dir;
-    ray.TMin = 0.01;
+    ray.TMin = 0.0001;
     ray.TMax = rtaoMaxDist;
 
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> rq;
-    let rayFlags = RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
+    let rayFlags = RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE> rq;
 
     rq.TraceRayInline(accelerationStructure, rayFlags, 0xFF, ray);
 
     while (rq.Proceed()) {}
 
+    float3 resultRadiance;
     if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
         uint instanceID = rq.CommittedRayInstanceCustomIndex() + rq.CommittedGeometryIndex();
         uint primIndex = rq.CommittedPrimitiveIndex();
@@ -44,39 +48,44 @@ float3 calculate_gi(float3 P, float3 N, inout uint seed, out float hitDist) {
         float3 hitPos = ray.Origin + hitDist * ray.Direction;
 
         InstanceData inst = instanceDataBuffer[instanceID];
+        float2 uv = ((inst.activeAttributes & (1u | 8u)) != 0u)
+            ? intersection_uv(instanceID, primIndex, bary)
+            : float2(0.0);
 
         float3 hitAlbedo;
         if ((inst.activeAttributes & 1u) != 0u) {
-            float2 uv = intersection_uv(instanceID, primIndex, bary);
-            // Passe le mip à 3.0 ou 4.0 si tes textures ont des mipmaps (meilleur cache + moins de bruit)
-            hitAlbedo = globalTextures[inst.materialID].SampleLevel(uv, 0).rgb;
+            hitAlbedo = globalTextures[inst.materialID].SampleLevel(uv, 3.0).rgb;
         } else {
             hitAlbedo = inst.baseColor.rgb;
         }
 
-        float3 hitColor;
         if ((inst.activeAttributes & 4u) != 0u) {
-            float3 hitN = intersection_normal(instanceID, primIndex, bary);
-            if (dot(hitN, ray.Direction) > 0.0) {
+            float3 hitNg;
+            float3 hitN = intersection_shading_normal(instanceID, primIndex, bary, rq.CommittedObjectToWorld3x4(), uv, 2.0, hitNg);
+            if (dot(hitNg, ray.Direction) > 0.0) {
+                hitNg = -hitNg;
                 hitN = -hitN;
             }
-            hitColor = shadeReflectionHit(hitPos, hitN, hitAlbedo, inst.metallic, inst.emissiveColor.rgb);
+            resultRadiance = shadeReflectionHit(hitPos, hitN, hitNg, hitAlbedo, inst.metallic, inst.emissiveColor.rgb);
         } else {
-            hitColor = hitAlbedo + inst.emissiveColor.rgb;
+            resultRadiance = hitAlbedo + inst.emissiveColor.rgb;
         }
-
-        // Anti-firefly (plus strict que sur les reflets car la GI diffuse à 1 spp est très sensible)
-        float max_radiance = 10.0;
-        float lum = dot(hitColor, float3(0.2126, 0.7152, 0.0722));
-        if (lum > max_radiance) {
-            hitColor *= max_radiance / max(lum, 0.001);
-        }
-
-        return hitColor;
+    } else {
+        hitDist = NRD_FP16_MAX;
+        uint skyW, skyH, skyMips;
+        prefilteredSkyMap.GetDimensions(0u, skyW, skyH, skyMips);
+        float skyMip = min(2.0, float(max(int(skyMips) - 1, 0)));
+        resultRadiance = prefilteredSkyMap.SampleLevel(dir, skyMip).rgb;
     }
 
-    hitDist = NRD_FP16_MAX;
-    return prefilteredSkyMap.SampleLevel(dir, 5.0).rgb;
+    // Anti-firefly (strict sur la GI diffuse 1 spp, y compris près du disque solaire HDR)
+    float max_radiance = 10.0;
+    float lum = dot(resultRadiance, float3(0.2126, 0.7152, 0.0722));
+    if (lum > max_radiance) {
+        resultRadiance *= max_radiance / max(lum, 0.001);
+    }
+
+    return resultRadiance;
 }
 
 void tracePrimarySunShadow(float3 P, float3 N, float3 L, float coneAngle, inout uint seed, out float distToOccluder, out float3 transmissionColor) {
