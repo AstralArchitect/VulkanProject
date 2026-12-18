@@ -1,1 +1,2 @@
 option('enable_dlss', type: 'feature', value: 'auto', description: 'Enable NVIDIA DLSS 3.5+ Ray Reconstruction via NGX')
+option('enable_fsr', type: 'feature', value: 'auto', description: 'Enable AMD FSR 3 and, on Windows, FSR 4 upscaling')

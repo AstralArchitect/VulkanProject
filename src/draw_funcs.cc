@@ -602,16 +602,39 @@ void VulkanApp::recordCommandBuffer(uint32_t imageIndex) {
     commandBuffer.endRendering();
   }
 
+  if (!backendWritesSwapchain && reconstructionBackend) {
+    reconstructionBackend->postTransmissivePass(
+        commandBuffer, currentFrameContext, renderTargets);
+  }
+
   if (backendWritesSwapchain) {
     // DLSS-RR : évalue DLSSD (rt.opaqueSceneHDR -> m_dlssOutputColor @ displayExtent) + tonemap vers Swapchain
     reconstructionBackend->execute(commandBuffer, currentFrameContext,
                                    renderTargets);
   } else {
-    // Modulaire : Passe finale Tonemapping + Flou menu (rt.opaqueSceneHDR -> Swapchain)
-    renderTargets.opaqueSceneHDR.transition(
+    // Modulaire/FSR : tonemap de la source fournie par le backend vers la Swapchain.
+    TrackedImage* tonemapSource = reconstructionBackend
+        ? reconstructionBackend->getTonemapSource(renderTargets)
+        : &renderTargets.opaqueSceneHDR;
+    if (!tonemapSource) {
+      tonemapSource = &renderTargets.opaqueSceneHDR;
+    }
+    tonemapSource->transition(
         commandBuffer, vk::ImageLayout::eShaderReadOnlyOptimal,
         vk::PipelineStageFlagBits2::eComputeShader,
         vk::AccessFlagBits2::eShaderRead);
+
+    vk::DescriptorImageInfo hdrInfo{
+        .sampler = *tonemapSampler,
+        .imageView = *tonemapSource->view,
+        .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
+    vk::WriteDescriptorSet hdrWrite{
+        .dstSet = *tonemapDescriptorSets[imageIndex],
+        .dstBinding = 0,
+        .descriptorCount = 1,
+        .descriptorType = vk::DescriptorType::eCombinedImageSampler,
+        .pImageInfo = &hdrInfo};
+    device.updateDescriptorSets(hdrWrite, nullptr);
 
     commandBuffer.bindPipeline(vk::PipelineBindPoint::eCompute, *tonemapPipeline);
     uint32_t isMenuOpenFlag = uiMode ? 1u : 0u;
@@ -669,6 +692,9 @@ void VulkanApp::updateUniformBuffer(uint32_t currentImage) {
   static glm::mat4 previousProj = glm::mat4(1.f);
   static glm::mat4 previousProjNoJitter = glm::mat4(1.f);
   static bool hasPreviousCamera = false;
+  static glm::vec3 previousCameraPosition{0.0f};
+  static glm::vec3 previousCameraFront{0.0f, 0.0f, -1.0f};
+  static float previousZoom = 45.0f;
   static uint32_t frameCounter = 0;
 
   // Logic next frame
@@ -680,20 +706,28 @@ void VulkanApp::updateUniformBuffer(uint32_t currentImage) {
       (renderTargets.displayExtent.width > 0 && renderTargets.displayExtent.height > 0)
           ? renderTargets.displayExtent
           : renderTargets.renderExtent;
+  constexpr float cameraNear = 0.1f;
+  constexpr float cameraFar = 1500.0f;
   glm::mat4 projNoJitter = glm::perspective(
       glm::radians(camera->Zoom),
       static_cast<float>(aspectExtent.width) /
           static_cast<float>(aspectExtent.height),
-      0.1f, 1500.0f);
+      cameraNear, cameraFar);
   projNoJitter[1][1] *= -1.0f; // Flip Y pour Vulkan
 
-  if (!hasPreviousCamera) {
+  const bool firstCameraFrame = !hasPreviousCamera;
+  if (firstCameraFrame) {
     previousView = view;
     previousProj = projNoJitter;
     previousProjNoJitter = projNoJitter;
     previousViewProjNoJitter = projNoJitter * view;
     hasPreviousCamera = true;
   }
+
+  const bool cameraCut = !firstCameraFrame && (
+      glm::length(camera->Position - previousCameraPosition) > 2.0f ||
+      std::abs(camera->Zoom - previousZoom) > 5.0f ||
+      glm::dot(camera->Front, previousCameraFront) < 0.5f);
 
   glm::vec2 jitter{0.0f, 0.0f};
   glm::mat4 proj = projNoJitter;
@@ -717,6 +751,21 @@ void VulkanApp::updateUniformBuffer(uint32_t currentImage) {
     proj[2][1] += (2.0f * jitter.y) /
                   static_cast<float>(renderTargets.renderExtent.height);
   }
+#ifdef ENABLE_FSR
+  else if (useFsrBackend()) {
+    auto* fsr = dynamic_cast<FsrBackend*>(reconstructionBackend.get());
+    if (fsr && fsr->getJitterOffset(
+            renderTargets.renderExtent, renderTargets.displayExtent,
+            frameCounter, jitter)) {
+      // Équivalent direct de translate(2 * jitter.x / W, -2 * jitter.y / H) * proj
+      // pour une projection GLM dont clip.w = -z_view.
+      proj[2][0] -= (2.0f * jitter.x) /
+                    static_cast<float>(renderTargets.renderExtent.width);
+      proj[2][1] += (2.0f * jitter.y) /
+                    static_cast<float>(renderTargets.renderExtent.height);
+    }
+  }
+#endif
 
   float time = glfwGetTime();
 
@@ -725,6 +774,7 @@ void VulkanApp::updateUniformBuffer(uint32_t currentImage) {
   ubo.prevViewProj = previousViewProjNoJitter;
   ubo.proj = proj;
   ubo.projNoJitter = projNoJitter;
+  ubo.jitterOffset = jitter;
   ubo.camPos = glm::vec4(camera->Position, 1.f);
   ubo.time = time;
 
@@ -755,6 +805,10 @@ void VulkanApp::updateUniformBuffer(uint32_t currentImage) {
   currentFrameContext.prevProj = previousProj;
   currentFrameContext.prevProjNoJitter = previousProjNoJitter;
   currentFrameContext.jitterOffset = jitter;
+  currentFrameContext.cameraNear = cameraNear;
+  currentFrameContext.cameraFar = cameraFar;
+  currentFrameContext.cameraFovAngleVertical = glm::radians(camera->Zoom);
+  currentFrameContext.resetHistory = firstCameraFrame || cameraCut;
   currentFrameContext.deltaTimeMs =
       (deltaTime > 0.0f) ? std::clamp(deltaTime * 1000.0f, 0.5f, 200.0f)
                          : 16.66f;
@@ -763,6 +817,9 @@ void VulkanApp::updateUniformBuffer(uint32_t currentImage) {
     reconstructionBackend->updateFrameConstants(currentFrameContext);
   }
 
+  previousCameraPosition = camera->Position;
+  previousCameraFront = camera->Front;
+  previousZoom = camera->Zoom;
   previousView = ubo.view;
   previousProj = ubo.proj;
   previousProjNoJitter = projNoJitter;
@@ -861,10 +918,14 @@ void VulkanApp::drawFrame() {
     auto [result, index] = swapChain.acquireNextImage(
         UINT64_MAX, *presentCompleteSemaphores[frameIndex], nullptr);
 
-    if (result == vk::Result::eErrorOutOfDateKHR ||
-        result == vk::Result::eSuboptimalKHR) {
+    if (result == vk::Result::eErrorOutOfDateKHR) {
       recreateSwapChain();
       return;
+    }
+    if (result == vk::Result::eSuboptimalKHR) {
+      // L'image et le sémaphore sont acquis : rendre cette frame pour consommer
+      // le sémaphore, puis recréer le swapchain après le present.
+      framebufferResized = true;
     }
     imageIndex = index;
   } catch (const vk::OutOfDateKHRError &) {
