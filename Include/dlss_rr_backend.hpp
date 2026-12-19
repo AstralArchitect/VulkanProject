@@ -47,7 +47,7 @@ public:
         const FrameContext& ctx,
         RenderTargets& rt) override;
 
-    bool isAvailable() const { return m_ngxInitialized && m_dlssdAvailable; }
+    bool isAvailable() const override { return m_ngxInitialized && m_dlssdAvailable; }
 
     // Calcule la résolution de rendu interne optimale pour une résolution d'affichage donnée
     vk::Extent2D queryOptimalRenderExtent(vk::Extent2D displayExtent, DlssQualityMode mode) const;

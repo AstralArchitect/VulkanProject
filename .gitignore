@@ -12,3 +12,7 @@ subprojects/imgui/
 jolt
 subprojects/nrd/
 imgui.ini
+
+# Pinned AMD SDK checkouts are fetched by scripts/fetch_fsr_sdk.py.
+third_party/FidelityFX-FSR3/
+third_party/FidelityFX-SDK/

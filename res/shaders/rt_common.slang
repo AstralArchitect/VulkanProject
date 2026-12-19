@@ -15,7 +15,7 @@ struct CameraUBO {
     float4x4 invViewProj;
     float4x4 projNoJitter;        // Projection Vulkan SANS jitter (pour Motion Vectors)
     float4x4 invViewProjNoJitter; // Optionnel si tu veux reconstruire P non-jitteré
-    float2 jitterOffset;         // Jitter sub-pixel courant [-0.5, +0.5]
+    float2 jitterOffset;         // Jitter sub-pixel courant, en pixels
     uint fullResReflections;               // 1 en mode DLSS-RR, 0 en mode FFX (blocs 2x2)
     uint _padDlss;
 };

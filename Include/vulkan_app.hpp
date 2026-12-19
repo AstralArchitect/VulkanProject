@@ -35,6 +35,9 @@ import vulkan_hpp;
 #ifdef ENABLE_DLSS
 #include "dlss_rr_backend.hpp"
 #endif
+#ifdef ENABLE_FSR
+#include "fsr_backend.hh"
+#endif
 
 #include "physics_world.hpp"
 
@@ -103,7 +106,7 @@ private:
     alignas(16) glm::mat4 invViewProj;
     alignas(16) glm::mat4 projNoJitter;     // Projection Vulkan SANS jitter (pour Motion Vectors)
     alignas(16) glm::mat4 invViewProjNoJitter; // Optionnel si tu veux reconstruire P non-jitteré
-    alignas(8)  glm::vec2 jitterOffset;     // Jitter sub-pixel courant [-0.5, +0.5]
+    alignas(8)  glm::vec2 jitterOffset;     // Jitter sub-pixel courant, en pixels
     uint32_t fullResReflections;            // 1 en mode DLSS-RR, 0 en mode FFX (blocs 2x2)
     uint32_t _padDlss;
   };
@@ -111,7 +114,9 @@ private:
 
   enum class ReconstructionMode : int {
       Modular = 0, // FFX Reflections + NRD REBLUR GI + NRD SIGMA Shadows
-      DlssRR  = 1  // NVIDIA DLSS 3.5+ Ray Reconstruction
+      DlssRR  = 1, // NVIDIA DLSS 3.5+ Ray Reconstruction
+      Fsr3    = 2, // AMD FSR 3.1.4 + composition modulaire
+      Fsr4    = 3  // AMD FSR 4 (provider Windows signe AMD)
   };
 
   bool dlssSupported = false;
@@ -121,7 +126,11 @@ private:
   DlssQualityMode pendingDlssQuality = DlssQualityMode::Quality;
   DlssModelPreset pendingDlssPreset = DlssModelPreset::DLSS_4_5;
   #endif
+  #ifdef ENABLE_FSR
+  FsrQualityMode pendingFsrQuality = FsrQualityMode::Quality;
+  #endif
   bool reconstructionRebuildPending = false;
+  std::string reconstructionLastError;
   GraphicsSettings graphicsSettings{};
 
   bool isFullscreen = false;
@@ -143,13 +152,28 @@ private:
 #endif
   }
 
+  bool useFsrBackend() const {
+#ifdef ENABLE_FSR
+      const auto* fsr = dynamic_cast<const FsrBackend*>(reconstructionBackend.get());
+      return fsr != nullptr && fsr->isAvailable();
+#else
+      return false;
+#endif
+  }
+
+  bool useTemporalUpscaling() const {
+      return useDlssBackend() || useFsrBackend();
+  }
+
   std::vector<const char *> requiredDeviceExtension = {
       vk::KHRSwapchainExtensionName,
       "VK_EXT_extended_dynamic_state",
       "VK_EXT_vertex_input_dynamic_state",
       "VK_KHR_acceleration_structure",
       "VK_KHR_ray_query",
-      "VK_KHR_deferred_host_operations"};
+      "VK_KHR_deferred_host_operations",
+      vk::KHRGetMemoryRequirements2ExtensionName,
+      vk::KHRDedicatedAllocationExtensionName};
 
   GLFWwindow *window = nullptr;
 

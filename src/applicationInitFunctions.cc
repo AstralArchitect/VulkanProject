@@ -435,14 +435,6 @@ void VulkanApp::createLogicalDevice()
     dlssSupported = NgxVkHelpers::appendSupportedDeviceExtensions(
         *instance, *physicalDevice, availVkProps, ngxDevExtStorage, enabledExts);
 
-#ifdef ENABLE_DLSS
-    if (dlssSupported)
-    {
-        activeReconstructionMode = ReconstructionMode::DlssRR;
-        pendingReconstructionMode = ReconstructionMode::DlssRR;
-    }
-#endif
-
     vk::DeviceCreateInfo deviceCreateInfo{
         .pNext = &featureChain.get<vk::PhysicalDeviceFeatures2>(),
         .queueCreateInfoCount = 1,
@@ -1425,10 +1417,17 @@ void VulkanApp::createTonemapResources()
         .pSetLayouts = layouts.data()};
     tonemapDescriptorSets = device.allocateDescriptorSets(allocInfo);
 
+    TrackedImage* tonemapSource = reconstructionBackend
+        ? reconstructionBackend->getTonemapSource(renderTargets)
+        : &renderTargets.opaqueSceneHDR;
+    if (!tonemapSource) {
+        tonemapSource = &renderTargets.opaqueSceneHDR;
+    }
+
     for (uint32_t i = 0; i < imageCount; ++i) {
         vk::DescriptorImageInfo hdrInfo{
             .sampler = *tonemapSampler,
-            .imageView = *renderTargets.opaqueSceneHDR.view,
+            .imageView = *tonemapSource->view,
             .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal};
         vk::DescriptorImageInfo swapchainInfo{
             .imageView = *swapChainImageViews[i],
@@ -1556,65 +1555,96 @@ void VulkanApp::createBlurMipsResources()
 void VulkanApp::initReconstructionBackend()
 {
     vk::Extent2D renderExtent = swapChainExtent;
-#ifdef ENABLE_DLSS
-    if (activeReconstructionMode == ReconstructionMode::DlssRR && dlssSupported) {
-        if (!dynamic_cast<DlssRRBackend*>(reconstructionBackend.get())) {
-            auto dlss = std::make_unique<DlssRRBackend>(instance, physicalDevice, device, commandPool, graphicsQueue);
-            if (dlss->isAvailable()) {
-                dlss->setQualityMode(pendingDlssQuality);
-                dlss->setModelPreset(pendingDlssPreset);
-                reconstructionBackend = std::move(dlss);
-            } else {
-                activeReconstructionMode = ReconstructionMode::Modular;
-                pendingReconstructionMode = ReconstructionMode::Modular;
-                dlssSupported = false;
+    reconstructionLastError.clear();
+
+    try {
+        if (activeReconstructionMode == ReconstructionMode::Modular) {
+            if (!dynamic_cast<ModularDenoiserBackend*>(reconstructionBackend.get())) {
+                reconstructionBackend = std::make_unique<ModularDenoiserBackend>(device, physicalDevice, commandPool, graphicsQueue);
             }
+            renderExtent = computeModularRenderExtent(swapChainExtent);
         }
-        if (auto* dlss = dynamic_cast<DlssRRBackend*>(reconstructionBackend.get())) {
+#ifdef ENABLE_DLSS
+        else if (activeReconstructionMode == ReconstructionMode::DlssRR) {
+            if (!dlssSupported) {
+                throw std::runtime_error("DLSS est indisponible sur ce GPU/driver");
+            }
+            auto* dlss = dynamic_cast<DlssRRBackend*>(reconstructionBackend.get());
+            if (!dlss) {
+                auto newDlss = std::make_unique<DlssRRBackend>(instance, physicalDevice, device, commandPool, graphicsQueue);
+                if (!newDlss->isAvailable()) {
+                    throw std::runtime_error("le provider NVIDIA DLSS n'a pas pu etre initialise");
+                }
+                dlss = newDlss.get();
+                reconstructionBackend = std::move(newDlss);
+            }
             dlss->setQualityMode(pendingDlssQuality);
             dlss->setModelPreset(pendingDlssPreset);
             renderExtent = dlss->queryOptimalRenderExtent(swapChainExtent, pendingDlssQuality);
         }
-    }
 #endif
-    if (activeReconstructionMode == ReconstructionMode::Modular) {
-        if (!dynamic_cast<ModularDenoiserBackend*>(reconstructionBackend.get())) {
-            reconstructionBackend = std::make_unique<ModularDenoiserBackend>(device, physicalDevice, commandPool, graphicsQueue);
+#ifdef ENABLE_FSR
+        else if (activeReconstructionMode == ReconstructionMode::Fsr3 ||
+                 activeReconstructionMode == ReconstructionMode::Fsr4) {
+            const FsrVersion requestedVersion = activeReconstructionMode == ReconstructionMode::Fsr3
+                ? FsrVersion::FSR3
+                : FsrVersion::FSR4;
+            auto* fsr = dynamic_cast<FsrBackend*>(reconstructionBackend.get());
+            if (!fsr || fsr->getVersion() != requestedVersion) {
+                auto newFsr = std::make_unique<FsrBackend>(
+                    device, physicalDevice, commandPool, graphicsQueue,
+                    requestedVersion, pendingFsrQuality);
+                fsr = newFsr.get();
+                reconstructionBackend = std::move(newFsr);
+            }
+            fsr->setQualityMode(pendingFsrQuality);
+            renderExtent = fsr->queryOptimalRenderExtent(swapChainExtent);
         }
-        renderExtent = computeModularRenderExtent(swapChainExtent);
-    }
+#endif
+        else {
+            throw std::runtime_error("le backend de reconstruction selectionne n'est pas compile");
+        }
 
-    // Crée renderTargets avec renderExtent (interne) et swapChainExtent (affichage)
-    createRenderTargets(renderExtent, swapChainExtent);
-    createReflectionResources();
-    createGIResources();
-    try {
-        reconstructionBackend->resize(renderExtent, swapChainExtent, renderTargets, static_cast<uint32_t>(swapChainImageViews.size()));
+        // Crée renderTargets avec renderExtent (interne) et swapChainExtent (affichage)
+        createRenderTargets(renderExtent, swapChainExtent);
+        createReflectionResources();
+        createGIResources();
+        reconstructionBackend->resize(
+            renderExtent, swapChainExtent, renderTargets,
+            static_cast<uint32_t>(swapChainImageViews.size()));
+        if (!reconstructionBackend->isAvailable()) {
+            throw std::runtime_error("le backend de reconstruction n'a pas pu etre initialise");
+        }
     } catch (const std::exception& e) {
-#ifdef ENABLE_DLSS
-        if (activeReconstructionMode == ReconstructionMode::DlssRR) {
-            std::cerr << "[DLSS-RR] Echec d'initialisation, bascule automatique sur Modulaire (FFX + NRD) : "
-                      << e.what() << std::endl;
-            activeReconstructionMode = ReconstructionMode::Modular;
-            pendingReconstructionMode = ReconstructionMode::Modular;
-            dlssSupported = false;
-            renderExtent = computeModularRenderExtent(swapChainExtent);
-            reconstructionBackend = std::make_unique<ModularDenoiserBackend>(device, physicalDevice, commandPool, graphicsQueue);
-            createRenderTargets(renderExtent, swapChainExtent);
-            createReflectionResources();
-            createGIResources();
-            reconstructionBackend->resize(renderExtent, swapChainExtent, renderTargets, static_cast<uint32_t>(swapChainImageViews.size()));
-        } else {
+        if (activeReconstructionMode == ReconstructionMode::Modular) {
             throw;
         }
-#else
-        throw;
-#endif
+
+        const ReconstructionMode failedMode = activeReconstructionMode;
+        std::cerr << "[Reconstruction] Echec d'initialisation, bascule sur Modulaire (FFX + NRD) : "
+                  << e.what() << std::endl;
+        reconstructionLastError = e.what();
+        activeReconstructionMode = ReconstructionMode::Modular;
+        pendingReconstructionMode = ReconstructionMode::Modular;
+        if (failedMode == ReconstructionMode::DlssRR) {
+            dlssSupported = false;
+        }
+
+        reconstructionBackend.reset();
+        reconstructionBackend = std::make_unique<ModularDenoiserBackend>(
+            device, physicalDevice, commandPool, graphicsQueue);
+        renderExtent = computeModularRenderExtent(swapChainExtent);
+        createRenderTargets(renderExtent, swapChainExtent);
+        createReflectionResources();
+        createGIResources();
+        reconstructionBackend->resize(
+            renderExtent, swapChainExtent, renderTargets,
+            static_cast<uint32_t>(swapChainImageViews.size()));
     }
 
-    // Applique le mip-LOD bias négatif uniquement pour DLSS-RR (upscaling temporel) ;
-    // en mode Modulaire (upscaling spatial), un biais négatif créerait du scintillement.
-    float mipBias = (useDlssBackend() && renderExtent.width < swapChainExtent.width)
+    // Les upscalers temporels nécessitent un biais négatif ; le mode Modulaire
+    // conserve un biais nul pour éviter le scintillement de son upscale spatial.
+    const float mipBias = (useTemporalUpscaling() && renderExtent.width < swapChainExtent.width)
         ? (std::log2(static_cast<float>(renderExtent.width) / static_cast<float>(swapChainExtent.width)) - 1.0f)
         : 0.0f;
     textureManager.setMipLodBias(mipBias);
@@ -2131,17 +2161,89 @@ void VulkanApp::renderUI()
 
             // TAB 1: GRAPHISMES & SHADERS
             if (ImGui::BeginTabItem("Graphismes")) {
-                const char* modes[] = { "Modulaire (AMD FFX + NVIDIA NRD)", "NVIDIA DLSS" };
+                const char* modes[] = {
+                    "Modulaire (AMD FFX + NVIDIA NRD)",
+                    "NVIDIA DLSS",
+                    "AMD FSR 3",
+                    "AMD FSR 4 (Windows)"
+                };
                 int currentMode = static_cast<int>(pendingReconstructionMode);
-                if (!dlssSupported) ImGui::BeginDisabled();
-                if (ImGui::Combo("Backend de reconstruction", &currentMode, modes, 2)) {
-                    pendingReconstructionMode = static_cast<ReconstructionMode>(currentMode);
-                    reconstructionRebuildPending = true;
+                if (currentMode < 0 || currentMode >= IM_ARRAYSIZE(modes)) {
+                    currentMode = 0;
+                }
+                auto modeAvailable = [this](int mode) {
+                    switch (static_cast<ReconstructionMode>(mode)) {
+                        case ReconstructionMode::Modular:
+                            return true;
+                        case ReconstructionMode::DlssRR:
+#ifdef ENABLE_DLSS
+                            return dlssSupported;
+#else
+                            return false;
+#endif
+                        case ReconstructionMode::Fsr3:
+#ifdef ENABLE_FSR3
+                            return true;
+#else
+                            return false;
+#endif
+                        case ReconstructionMode::Fsr4:
+#ifdef ENABLE_FSR4
+                            return true;
+#else
+                            return false;
+#endif
+                    }
+                    return false;
+                };
+
+                if (ImGui::BeginCombo("Backend de reconstruction", modes[currentMode])) {
+                    for (int i = 0; i < IM_ARRAYSIZE(modes); ++i) {
+                        const bool available = modeAvailable(i);
+                        if (!available) ImGui::BeginDisabled();
+                        if (ImGui::Selectable(modes[i], currentMode == i)) {
+                            pendingReconstructionMode = static_cast<ReconstructionMode>(i);
+                            reconstructionRebuildPending = true;
+                        }
+                        if (currentMode == i) ImGui::SetItemDefaultFocus();
+                        if (!available) ImGui::EndDisabled();
+                    }
+                    ImGui::EndCombo();
+                }
+
+                const char* activeBackendName = "aucun";
+                if (reconstructionBackend) {
+                    if (reconstructionBackend->isAvailable()) {
+                        activeBackendName = reconstructionBackend->getName();
+                    }
+#ifdef ENABLE_FSR
+                    else if (dynamic_cast<FsrBackend*>(reconstructionBackend.get())) {
+                        activeBackendName = "Modulaire (secours, sans FSR)";
+                    }
+#endif
+                }
+                ImGui::Text("Backend demande : %s", modes[static_cast<int>(activeReconstructionMode)]);
+                ImGui::Text("Backend actif : %s", activeBackendName);
+                if (pendingReconstructionMode != activeReconstructionMode) {
+                    ImGui::TextDisabled("Changement demande, application a la prochaine frame");
                 }
                 if (!dlssSupported) {
-                    ImGui::EndDisabled();
-                    ImGui::TextDisabled("(DLSS indisponible sur ce GPU/driver)");
+                    ImGui::TextDisabled("DLSS indisponible sur ce GPU/driver");
                 }
+#if !defined(ENABLE_FSR3)
+                ImGui::TextDisabled("FSR 3 non compile : SDK AMD 1.1.4 requis");
+#endif
+#if !defined(ENABLE_FSR4)
+#ifdef _WIN32
+                ImGui::TextDisabled("FSR 4 non compile : SDK et DLL AMD signees requis");
+#else
+                ImGui::TextDisabled("FSR 4 : Windows uniquement, avec les DLL AMD signees");
+#endif
+#endif
+                if (!reconstructionLastError.empty()) {
+                    ImGui::TextWrapped("Dernier echec du backend demande : %s", reconstructionLastError.c_str());
+                }
+
                 if (reconstructionBackend) {
                     reconstructionBackend->renderDebugUI();
 #ifdef ENABLE_DLSS
@@ -2149,6 +2251,14 @@ void VulkanApp::renderUI()
                         if (dlss->consumeConfigChanged()) {
                             pendingDlssQuality = dlss->getQualityMode();
                             pendingDlssPreset = dlss->getModelPreset();
+                            reconstructionRebuildPending = true;
+                        }
+                    }
+#endif
+#ifdef ENABLE_FSR
+                    if (auto* fsr = dynamic_cast<FsrBackend*>(reconstructionBackend.get())) {
+                        if (fsr->consumeConfigChanged()) {
+                            pendingFsrQuality = fsr->getQualityMode();
                             reconstructionRebuildPending = true;
                         }
                     }
@@ -2164,7 +2274,7 @@ void VulkanApp::renderUI()
                 }
 
                 // Sélecteur de résolution interne pour le mode Modulaire (permet ex. 1080p en plein écran 4K)
-                const bool dlssSelected = (pendingReconstructionMode == ReconstructionMode::DlssRR && dlssSupported);
+                const bool temporalSelected = pendingReconstructionMode != ReconstructionMode::Modular;
                 uint32_t maxSelectableHeight = swapChainExtent.height;
                 uint32_t refAspectW = swapChainExtent.width;
                 uint32_t refAspectH = swapChainExtent.height;
@@ -2207,7 +2317,7 @@ void VulkanApp::renderUI()
                     }
                 }
 
-                if (dlssSelected) ImGui::BeginDisabled();
+                if (temporalSelected) ImGui::BeginDisabled();
                 if (ImGui::BeginCombo("Résolution de rendu", heightLabels[selectedIdx].c_str())) {
                     for (size_t i = 0; i < heightChoices.size(); ++i) {
                         const bool isSelected = (static_cast<int>(i) == selectedIdx);
@@ -2221,9 +2331,9 @@ void VulkanApp::renderUI()
                     }
                     ImGui::EndCombo();
                 }
-                if (dlssSelected) {
+                if (temporalSelected) {
                     ImGui::EndDisabled();
-                    ImGui::TextDisabled("(En mode DLSS, la résolution de rendu est gérée par le mode qualité DLSS)");
+                    ImGui::TextDisabled("(En mode DLSS/FSR, la résolution de rendu est gérée par le mode qualité)");
                 }
 
                 const float renderScalePct = (renderTargets.displayExtent.height > 0)
@@ -2236,10 +2346,12 @@ void VulkanApp::renderUI()
                 ImGui::Text("Résolution Affichage : %u x %u px",
                             renderTargets.displayExtent.width,
                             renderTargets.displayExtent.height);
-                if (!useDlssBackend() &&
+                if (!useTemporalUpscaling() &&
                     (renderTargets.renderExtent.width < renderTargets.displayExtent.width ||
                      renderTargets.renderExtent.height < renderTargets.displayExtent.height)) {
                     ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.5f, 1.0f), "Upscaling spatial actif : Catmull-Rom 5-taps");
+                } else if (useFsrBackend()) {
+                    ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.5f, 1.0f), "Upscaling temporel FSR actif : sortie a la resolution d'affichage");
                 }
 
                 ImGui::Separator();

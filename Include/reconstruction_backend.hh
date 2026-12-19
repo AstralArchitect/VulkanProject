@@ -26,7 +26,11 @@ struct FrameContext {
 
     glm::mat4 projNoJitter{1.0f};
     glm::mat4 prevProjNoJitter{1.0f};
-    glm::vec2 jitterOffset{0.0f, 0.0f}; // Valeur brute Halton [-0.5, +0.5]
+    glm::vec2 jitterOffset{0.0f, 0.0f}; // Decalage subpixel exprime en pixels
+    float cameraNear = 0.1f;
+    float cameraFar = 1500.0f;
+    float cameraFovAngleVertical = 0.785398163f;
+    bool resetHistory = false;
 };
 
 // Interface commune permettant de basculer entre :
@@ -37,6 +41,8 @@ public:
     virtual ~IReconstructionBackend() = default;
 
     virtual const char* getName() const = 0;
+
+    virtual bool isAvailable() const { return true; }
 
     // true si execute() écrit directement dans ctx.swapchainImageView (ex. DLSS-RR)
     // false si execute() écrit dans rt.opaqueSceneHDR et laisse VulkanApp faire le tonemapping
@@ -61,6 +67,18 @@ public:
         vk::raii::CommandBuffer& cmd,
         const FrameContext& ctx,
         RenderTargets& rt) = 0;
+
+    // Optionnel : passe exécutée après les transmissifs et avant le tonemap.
+    virtual void postTransmissivePass(
+        vk::raii::CommandBuffer& /*cmd*/,
+        const FrameContext& /*ctx*/,
+        RenderTargets& /*rt*/) {}
+
+    // Source HDR à tonemapper. Les backends temporels peuvent fournir une
+    // image déjà à displayExtent, évitant ainsi un second upscale spatial.
+    virtual TrackedImage* getTonemapSource(RenderTargets& rt) {
+        return &rt.opaqueSceneHDR;
+    }
 
     virtual void renderDebugUI() {}
 };
